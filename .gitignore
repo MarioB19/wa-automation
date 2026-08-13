@@ -1,0 +1,12 @@
+node_modules/
+coverage/
+dist/
+data/
+.env
+.env.*
+!.env.example
+!.env.production.example
+session/
+receipts/
+*.log
+.wrangler/

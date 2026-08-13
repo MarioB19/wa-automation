@@ -1,0 +1,118 @@
+# Vibe Conversa
+
+Sales Automation OS para operar ventas por WhatsApp con flujos versionados,
+vendedor con IA, análisis de comprobantes y control humano.
+
+## Capacidades
+
+- Sesión WhatsApp Business mediante OpenWA y QR.
+- Shadow mode, closed loop, allowlist y kill switch.
+- Inbox, timeline, handoff humano y respuestas manuales.
+- Outbox con vista previa, aprobación, cancelación e idempotencia.
+- Constructor reusable de activadores, mensajes, tiempos y archivos.
+- Entrega exacta 5/5 e instrucciones bancarias mediante secretos.
+- Remarketing a las 2 y 23 horas; no existe seguimiento a 48 horas.
+- Vendedor OpenAI limitado por la base de conocimiento de cada flujo.
+- Análisis visual de comprobantes con salida estructurada.
+- Separación entre aprobación documental y conciliación financiera manual.
+
+## Arquitectura y base de datos
+
+La aplicación utiliza **SQLite** mediante `better-sqlite3`. Es la opción adecuada
+para una sola instancia porque simplifica los jobs, el outbox y la sesión sin
+agregar infraestructura. En producción el archivo, la llave de cifrado, los
+assets, los comprobantes y la sesión de WhatsApp viven en un volumen persistente.
+
+Si en el futuro se ejecutan varias réplicas o varios números simultáneos, la
+migración prevista es PostgreSQL más una cola distribuida. El dominio y los
+flujos no dependen de SQLite.
+
+```text
+WhatsApp ↔ OpenWA ↔ Orquestador determinista ↔ SQLite
+                         ├── OpenAI · vendedor
+                         ├── OpenAI · comprobantes
+                         └── Outbox / scheduler
+Dashboard ↔ HTTPS ↔ API
+```
+
+## OpenAI
+
+La integración usa Responses API y salidas estructuradas.
+
+- El vendedor puede contestar dudas, rechazar, pedir handoff o reconocer una
+  pregunta de pago.
+- No puede avanzar compuertas, entregar archivos, compartir la CLABE, aprobar
+  envíos ni cambiar estados directamente.
+- El analizador extrae monto, moneda, fecha, banco, destinatario, terminación,
+  referencia, estado visible y nivel de confianza.
+- Después del modelo, un validador determinista decide `approved`, `retry` o
+  `human_review`.
+- `RECEIPT_APPROVED` es éxito operativo; sólo la auditoría humana produce
+  `RECONCILED`.
+
+La clave se configura exclusivamente como `OPENAI_API_KEY` dentro de `.env` o
+del gestor de secretos del servidor. Los valores `.env` están ignorados por Git.
+
+## Arranque local
+
+```bash
+npm install --legacy-peer-deps
+npm install --prefix apps/dashboard
+cp .env.example .env
+npm run dev
+```
+
+Abre `http://localhost:3000`. El dashboard usa el proxy local para comunicarse
+con la API en `127.0.0.1:8787`.
+
+## Configurar IA por flujo
+
+En **Flujos → Inteligencia** puedes:
+
+- activar o desactivar el vendedor;
+- elegir el modelo;
+- definir personalidad e instrucciones;
+- mantener una base de conocimiento autorizada;
+- limitar la longitud de respuestas;
+- activar el analizador multimodal;
+- elegir su modelo y umbral de confianza.
+
+Los modelos predeterminados son `gpt-5.6-terra`, configurables también mediante
+`OPENAI_SELLER_MODEL` y `OPENAI_RECEIPT_MODEL`.
+
+## Prueba con teléfono
+
+1. Usa un número secundario en WhatsApp Business para el bot.
+2. Agrega tu número personal a **Contactos autorizados**.
+3. Mantén Shadow mode y kill switch encendido.
+4. Presiona **Mostrar QR** y vincula el dispositivo.
+5. Envía un mensaje desde tu teléfono y confirma que aparece sin respuesta.
+6. Activa Closed loop + Revisión antes de enviar.
+7. Recorre G1, G2 y G3; aprueba cada borrador.
+8. Al llegar a pago, manda una imagen o PDF para probar el analizador.
+
+## Despliegue permanente
+
+La aplicación está preparada para un VPS Linux con Docker Compose, volumen
+persistente, reinicio automático, HTTPS y contraseña de acceso. No conviene
+separar sólo el dashboard en hosting serverless porque OpenWA necesita Chromium,
+un proceso permanente y una sesión durable.
+
+Consulta [DEPLOYMENT.md](./DEPLOYMENT.md) para el procedimiento. El despliegue
+real requiere un VPS y un dominio bajo tu control.
+
+## Calidad
+
+```bash
+npm run qa
+npm run lint --prefix apps/dashboard
+npm test --prefix apps/dashboard
+docker compose config
+```
+
+## Riesgo de OpenWA
+
+OpenWA es un transporte no oficial y arrastra dependencias antiguas con alertas
+de seguridad. Mantén un número dedicado, allowlist, kill switch, acceso privado
+y copias del volumen. Para producción autorizada a mayor escala, sustituye el
+adaptador por WhatsApp Cloud API sin cambiar el motor de flujos.

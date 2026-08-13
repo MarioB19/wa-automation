@@ -1,0 +1,37 @@
+{
+  "name": "vibe-conversa-sales-os",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.11.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build:api": "tsc -p tsconfig.build.json",
+    "dev:api": "node scripts/run-api.mjs",
+    "start:api": "node scripts/run-api.mjs",
+    "dev:dashboard": "npm run dev --prefix apps/dashboard",
+    "build:dashboard": "npm run build --prefix apps/dashboard",
+    "start:production": "node scripts/start-production.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run tests/*.test.ts",
+    "test:watch": "vitest tests/*.test.ts",
+    "qa": "npm run typecheck && npm test && npm run build:api"
+  },
+  "dependencies": {
+    "@open-wa/wa-automate": "4.76.0",
+    "better-sqlite3": "12.4.1",
+    "openai": "^7.4.0",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "7.6.13",
+    "@types/node": "22.19.19",
+    "typescript": "5.9.3",
+    "vitest": "4.1.10"
+  }
+}

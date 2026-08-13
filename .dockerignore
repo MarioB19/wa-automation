@@ -1,0 +1,14 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+!.env.production.example
+node_modules
+apps/dashboard/node_modules
+dist
+apps/dashboard/dist
+data
+coverage
+.wrangler
+*.log
