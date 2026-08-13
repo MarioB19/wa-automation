@@ -28,6 +28,13 @@ export class SessionManager extends EventEmitter {
   private client: WaClient | null = null;
   private inboundHandler: ((input: InboundEnvelope) => Promise<void>) | null = null;
   private contactAuthorizer: (contactRef: string) => boolean = () => false;
+  private mediaAuthorizer: (contactRef: string) => boolean = () => false;
+  private autoReconnect = false;
+  private reconnectAttempt = 0;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private connectPromise: Promise<SessionSnapshot> | null = null;
+  private connectionGeneration = 0;
+  private qrCleanup: (() => void) | null = null;
   private snapshot: SessionSnapshot = {
     provider: "simulator",
     status: "idle",
@@ -50,7 +57,13 @@ export class SessionManager extends EventEmitter {
     this.contactAuthorizer = authorizer;
   }
 
+  setMediaAuthorizer(authorizer: (contactRef: string) => boolean): void {
+    this.mediaAuthorizer = authorizer;
+  }
+
   useSimulator(sessionId = "simulator"): SessionSnapshot {
+    this.autoReconnect = false;
+    this.cancelPendingConnection();
     this.snapshot = {
       provider: "simulator",
       status: "ready",
@@ -64,11 +77,34 @@ export class SessionManager extends EventEmitter {
     return this.getSnapshot();
   }
 
+  startAutoConnect(sessionId: string): void {
+    this.autoReconnect = true;
+    this.clearReconnectTimer();
+    void this.openSession(sessionId);
+  }
+
   async connectOpenWa(sessionId: string): Promise<SessionSnapshot> {
+    this.autoReconnect = true;
+    this.clearReconnectTimer();
+    return this.openSession(sessionId);
+  }
+
+  private async openSession(sessionId: string): Promise<SessionSnapshot> {
+    if (this.connectPromise) return this.connectPromise;
     if (this.snapshot.status === "starting" || this.snapshot.status === "qr") {
       return this.getSnapshot();
     }
-    await this.disconnect();
+    const pending = this.openSessionInternal(sessionId);
+    const tracked = pending.finally(() => {
+      if (this.connectPromise === tracked) this.connectPromise = null;
+    });
+    this.connectPromise = tracked;
+    return tracked;
+  }
+
+  private async openSessionInternal(sessionId: string): Promise<SessionSnapshot> {
+    const generation = ++this.connectionGeneration;
+    await this.stopClient();
     this.setSnapshot({
       provider: "openwa",
       status: "starting",
@@ -87,15 +123,30 @@ export class SessionManager extends EventEmitter {
       if (typeof create !== "function") throw new Error("OpenWA create() unavailable");
 
       const qrListener = (data: unknown, emittedSessionId: string) => {
-        if (emittedSessionId !== sessionId || typeof data !== "string") return;
+        if (
+          generation !== this.connectionGeneration ||
+          !this.autoReconnect ||
+          emittedSessionId !== sessionId ||
+          typeof data !== "string"
+        ) {
+          return;
+        }
         const qrDataUrl = data.startsWith("data:image")
           ? data
           : `data:image/png;base64,${data}`;
         this.setSnapshot({ status: "qr", qrDataUrl });
       };
-      ev?.on?.(`qr.${sessionId}`, qrListener);
+      const qrEvent = `qr.${sessionId}`;
+      const cleanupQr = () => {
+        if (typeof ev?.off === "function") ev.off(qrEvent, qrListener);
+        else ev?.removeListener?.(qrEvent, qrListener);
+        if (this.qrCleanup === cleanupQr) this.qrCleanup = null;
+      };
+      this.qrCleanup?.();
+      this.qrCleanup = cleanupQr;
+      ev?.on?.(qrEvent, qrListener);
 
-      this.client = await create({
+      const client: WaClient = await create({
         sessionId,
         sessionDataPath,
         multiDevice: true,
@@ -107,6 +158,12 @@ export class SessionManager extends EventEmitter {
         logConsole: false,
         popup: false,
       });
+      if (generation !== this.connectionGeneration || !this.autoReconnect) {
+        await killClient(client);
+        return this.getSnapshot();
+      }
+      cleanupQr();
+      this.client = client;
 
       this.client?.onMessage(async (message: any) => {
         if (!this.inboundHandler || message?.fromMe || message?.isGroupMsg) return;
@@ -114,7 +171,9 @@ export class SessionManager extends EventEmitter {
         const body = String(message?.body ?? message?.caption ?? "").trim();
         const contactRef = String(message?.from ?? "");
         const media =
-          (type === "image" || type === "document") && this.contactAuthorizer(contactRef)
+          (type === "image" || type === "document") &&
+          this.contactAuthorizer(contactRef) &&
+          this.mediaAuthorizer(contactRef)
             ? await this.saveAuthorizedMedia(message)
             : null;
         await this.inboundHandler({
@@ -129,41 +188,59 @@ export class SessionManager extends EventEmitter {
       });
 
       this.client?.onStateChanged?.((state: string) => {
+        if (generation !== this.connectionGeneration || this.client !== client) return;
         const normalized = state.toLocaleLowerCase();
-        if (normalized.includes("connected")) {
-          this.setSnapshot({ status: "ready", qrDataUrl: null, lastReadyAt: Date.now() });
+        if (["tos_block", "smb_tos_block", "proxyblock", "deprecated_version"].includes(normalized)) {
+          this.autoReconnect = false;
+          this.clearReconnectTimer();
+          this.setSnapshot({ status: "error", lastError: `OpenWA state: ${state}` });
+          void this.stopClient();
+        } else if (normalized === "unpaired") {
+          this.setSnapshot({
+            status: "disconnected",
+            qrDataUrl: null,
+            lastError: "La sesión requiere volver a escanear QR",
+          });
+          this.scheduleReconnect();
         } else if (
-          normalized.includes("unpaired") ||
-          normalized.includes("conflict") ||
-          normalized.includes("disconnected")
+          ["unpaired_idle", "conflict", "disconnected", "unlaunched", "timeout"].includes(normalized)
         ) {
           this.setSnapshot({ status: "disconnected" });
+          this.scheduleReconnect();
+        } else if (normalized === "connected") {
+          this.reconnectAttempt = 0;
+          this.clearReconnectTimer();
+          this.setSnapshot({ status: "ready", qrDataUrl: null, lastReadyAt: Date.now() });
         }
       });
 
+      this.reconnectAttempt = 0;
+      this.clearReconnectTimer();
       this.setSnapshot({ status: "ready", qrDataUrl: null, lastReadyAt: Date.now() });
     } catch (error) {
+      if (generation !== this.connectionGeneration || !this.autoReconnect) {
+        return this.getSnapshot();
+      }
       this.client = null;
       this.setSnapshot({ status: "error", lastError: safeError(error) });
+      this.scheduleReconnect();
+    } finally {
+      if (generation === this.connectionGeneration) this.qrCleanup?.();
     }
     return this.getSnapshot();
   }
 
   async disconnect(): Promise<SessionSnapshot> {
-    const client = this.client;
-    this.client = null;
-    if (client) {
-      try {
-        await client.kill?.();
-      } catch {
-        // Local teardown is best-effort.
-      }
-    }
+    this.autoReconnect = false;
+    this.cancelPendingConnection();
+    await this.stopClient();
     this.setSnapshot({ status: "idle", qrDataUrl: null });
     return this.getSnapshot();
   }
 
   async logout(): Promise<SessionSnapshot> {
+    this.autoReconnect = false;
+    this.cancelPendingConnection();
     const client = this.client;
     this.client = null;
     if (client) {
@@ -211,7 +288,7 @@ export class SessionManager extends EventEmitter {
       if (!match) return null;
       const mimeType = match[1] ?? "application/octet-stream";
       const bytes = Buffer.from(match[2] ?? "", "base64");
-      if (bytes.length === 0 || bytes.length > 20 * 1024 * 1024) return null;
+      if (bytes.length === 0 || bytes.length > 12 * 1024 * 1024) return null;
       const mediaSha256 = createHash("sha256").update(bytes).digest("hex");
       const directory = resolve(process.env.RECEIPT_MEDIA_DIR ?? "./data/receipts");
       mkdirSync(directory, { recursive: true });
@@ -238,6 +315,49 @@ export class SessionManager extends EventEmitter {
   private setSnapshot(patch: Partial<SessionSnapshot>): void {
     this.snapshot = { ...this.snapshot, ...patch, updatedAt: Date.now() };
     this.emit("changed", this.getSnapshot());
+  }
+
+  private async stopClient(): Promise<void> {
+    const client = this.client;
+    this.client = null;
+    if (!client) return;
+    try {
+      await client.kill?.();
+    } catch {
+      // Local teardown is best-effort.
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (!this.autoReconnect || this.reconnectTimer || this.snapshot.status === "qr") return;
+    const delay = Math.min(60_000, 2_000 * 2 ** Math.min(this.reconnectAttempt, 5));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.openSession(this.snapshot.sessionId);
+    }, delay);
+    this.reconnectTimer.unref();
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+  }
+
+  private cancelPendingConnection(): void {
+    this.connectionGeneration += 1;
+    this.connectPromise = null;
+    this.qrCleanup?.();
+    this.qrCleanup = null;
+    this.clearReconnectTimer();
+  }
+}
+
+async function killClient(client: WaClient): Promise<void> {
+  try {
+    await client.kill?.();
+  } catch {
+    // A superseded connection is best-effort cleanup.
   }
 }
 

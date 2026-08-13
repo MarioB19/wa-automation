@@ -7,6 +7,12 @@ import type {
   TransitionResult,
 } from "./types.js";
 
+export interface FlowTimingMs {
+  paymentDelayMs: number;
+  remarketing1DelayMs: number;
+  remarketing2DelayMs: number;
+}
+
 const RECEIPT_ELIGIBLE_STATES = new Set<Conversation["state"]>([
   "PAYMENT_INSTRUCTIONS_SENT",
   "REMARKETING_1_SENT",
@@ -17,6 +23,7 @@ const RECEIPT_ELIGIBLE_STATES = new Set<Conversation["state"]>([
 export function transition(
   current: Conversation,
   input: DomainInput,
+  timing: FlowTimingMs = FLOW_TIMING,
 ): TransitionResult {
   if (current.processedInputIds.includes(input.id)) {
     return { conversation: current, effects: [], duplicate: true };
@@ -67,7 +74,7 @@ export function transition(
         effects.push({
           type: "schedule_timer",
           timer: "send_payment_instructions",
-          runAt: input.at + FLOW_TIMING.paymentDelayMs,
+          runAt: input.at + timing.paymentDelayMs,
           dedupeKey: `${conversation.id}:timer:payment-instructions`,
         });
       }
@@ -81,13 +88,13 @@ export function transition(
           {
             type: "schedule_timer",
             timer: "send_remarketing_1",
-            runAt: input.at + FLOW_TIMING.remarketing1DelayMs,
+            runAt: input.at + timing.remarketing1DelayMs,
             dedupeKey: `${conversation.id}:timer:remarketing-1`,
           },
           {
             type: "schedule_timer",
             timer: "send_remarketing_2",
-            runAt: input.at + FLOW_TIMING.remarketing2DelayMs,
+            runAt: input.at + timing.remarketing2DelayMs,
             dedupeKey: `${conversation.id}:timer:remarketing-2`,
           },
         );

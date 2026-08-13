@@ -1,3 +1,5 @@
+name: vibe-conversa
+
 services:
   app:
     build: .
@@ -20,6 +22,8 @@ services:
     volumes:
       - vibe_conversa_data:/app/data
     shm_size: 1gb
+    mem_limit: 3g
+    cpus: 2.0
     security_opt:
       - no-new-privileges:true
     healthcheck:
@@ -28,6 +32,11 @@ services:
       timeout: 5s
       retries: 5
       start_period: 45s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
 
   caddy:
     image: caddy:2-alpine
@@ -49,6 +58,11 @@ services:
       - caddy_config:/config
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
 
 volumes:
   vibe_conversa_data:

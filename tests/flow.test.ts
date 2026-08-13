@@ -3,12 +3,45 @@ import {
   FLOW_TIMING,
   HOUR_MS,
   MINUTE_MS,
+  newConversation,
+  transition,
   validateReceiptAnalysis,
   type ReceiptAnalysis,
 } from "../packages/domain/src/index.js";
 import { PocHarness } from "../packages/testkit/src/index.js";
 
 describe("Acuerdo v2 — dominio puro", () => {
+  it("ejecuta los tiempos publicados por el flujo", () => {
+    const queued = {
+      ...newConversation("custom-timing"),
+      state: "DELIVERY_QUEUED" as const,
+    };
+    const delivered = transition(
+      queued,
+      { id: "delivered-custom", type: "delivery_completed", deliveredCount: 5, at: 1_000 },
+      { paymentDelayMs: 60_000, remarketing1DelayMs: 120_000, remarketing2DelayMs: 300_000 },
+    );
+
+    expect(delivered.effects).toContainEqual(
+      expect.objectContaining({ type: "schedule_timer", runAt: 61_000 }),
+    );
+
+    const paymentQueued = {
+      ...delivered.conversation,
+      state: "PAYMENT_INSTRUCTIONS_QUEUED" as const,
+    };
+    const paymentSent = transition(
+      paymentQueued,
+      { id: "payment-custom", type: "payment_instructions_sent", at: 70_000 },
+      { paymentDelayMs: 60_000, remarketing1DelayMs: 120_000, remarketing2DelayMs: 300_000 },
+    );
+    expect(
+      paymentSent.effects
+        .filter((effect) => effect.type === "schedule_timer")
+        .map((effect) => effect.runAt),
+    ).toEqual([190_000, 370_000]);
+  });
+
   it("un primer inbound permitido genera únicamente G1", async () => {
     const harness = await boot();
 

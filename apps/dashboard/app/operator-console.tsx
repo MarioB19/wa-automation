@@ -33,6 +33,19 @@ interface AiStatus {
   keyHint: string | null;
 }
 
+interface DeploymentReadiness {
+  serverReady: boolean;
+  phoneReady: boolean;
+  generatedAt: number;
+  checks: Array<{
+    id: string;
+    label: string;
+    phase: "server" | "phone";
+    status: "pass" | "pending" | "fail";
+    detail: string;
+  }>;
+}
+
 interface Conversation {
   id: string;
   contactMasked: string;
@@ -128,6 +141,7 @@ interface Bootstrap {
   flows: FlowListItem[];
   conversations: Conversation[];
   outbox: OutboxItem[];
+  readiness: DeploymentReadiness;
 }
 
 const EMPTY: Bootstrap = {
@@ -139,6 +153,7 @@ const EMPTY: Bootstrap = {
   flows: [],
   conversations: [],
   outbox: [],
+  readiness: { serverReady: false, phoneReady: false, generatedAt: 0, checks: [] },
 };
 
 export function OperatorConsole() {
@@ -160,6 +175,7 @@ export function OperatorConsole() {
           contactPolicy: next.settings.contactPolicy ?? "allowlist",
         },
         ai: next.ai ?? EMPTY.ai,
+        readiness: next.readiness ?? EMPTY.readiness,
       });
       setConnected(true);
       if (!selectedConversation && next.conversations[0]) setSelectedConversation(next.conversations[0].id);
@@ -266,6 +282,9 @@ function Operations({ data, mutate, show }: { data: Bootstrap; mutate: (path: st
       <button className={data.settings.globalKillSwitch ? "button primary" : "button danger"} onClick={() => void mutate("/api/settings", jsonOptions("PATCH", { globalKillSwitch: !data.settings.globalKillSwitch }), data.settings.globalKillSwitch ? "Kill switch desactivado" : "Envíos bloqueados")}>{data.settings.globalKillSwitch ? "Habilitar controles de envío" : "Bloquear todo ahora"}</button>
     </section>
 
+
+    <ReadinessPanel readiness={data.readiness} />
+
     <div className="metric-grid">
       <Metric label="Conversaciones" value={data.summary.conversations} hint="Histórico local" />
       <Metric label="Esperando respuesta" value={data.summary.awaiting} hint="Dentro de G1–G3" />
@@ -307,6 +326,10 @@ function Operations({ data, mutate, show }: { data: Bootstrap; mutate: (path: st
 
 function Agent({ name, detail, ready }: { name: string; detail: string; ready: boolean }) { return <div className="agent-chip"><span className={ready ? "on" : "off"}>{ready ? "✓" : "!"}</span><div><strong>{name}</strong><small>{detail}</small></div></div>; }
 
+function ReadinessPanel({ readiness }: { readiness: DeploymentReadiness }) {
+  return <section className="panel readiness-panel"><PanelTitle kicker="Preflight" title="Checklist de salida" badge={<span className={`tag ${readiness.phoneReady ? "tag-ready" : ""}`}>{readiness.phoneReady ? "Listo para E2E" : readiness.serverReady ? "Servidor listo" : "Configuración pendiente"}</span>} /><div className="readiness-grid">{readiness.checks.map((item) => <div className={`readiness-item ${item.status}`} key={item.id}><span>{item.status === "pass" ? "✓" : "!"}</span><div><strong>{item.label}</strong><small>{item.detail}</small></div><em>{item.phase === "server" ? "Servidor" : "Teléfono"}</em></div>)}</div></section>;
+}
+
 function Metric({ label, value, hint, accent }: { label: string; value: number; hint: string; accent?: boolean }) { return <div className={`metric ${accent ? "accent" : ""}`}><span>{label}</span><strong>{value}</strong><small>{hint}</small></div>; }
 function PanelTitle({ kicker, title, badge }: { kicker: string; title: string; badge?: React.ReactNode }) { return <div className="panel-title"><div><p className="eyebrow">{kicker}</p><h2>{title}</h2></div>{badge}</div>; }
 function Guard({ title, description, active, warning, onClick }: { title: string; description: string; active: boolean; warning?: boolean; onClick: () => void }) { return <button className={`guard ${active ? "active" : ""} ${warning ? "warning" : ""}`} onClick={onClick}><span className="radio">{active ? "●" : "○"}</span><span><strong>{title}</strong><small>{description}</small></span></button>; }
@@ -322,6 +345,7 @@ function Inbox({ data, selected, select, mutate }: { data: Bootstrap; selected: 
       <div className="chat-head"><div><strong>{active.displayName ?? active.contactMasked}</strong><span>{active.contactMasked} · {humanState(active.state)}</span></div><button className={`button ${active.humanControl ? "secondary" : "ghost"}`} onClick={() => void mutate(`/api/conversations/${active.id}/human-control`, jsonOptions("POST", { enabled: !active.humanControl }), active.humanControl ? "Automatización disponible" : "Control humano activado")}>{active.humanControl ? "Devolver al flujo" : "Tomar control"}</button></div>
       <div className="timeline">{detail.messages?.map((message: any) => <div key={message.id} className={`message ${message.direction}`}><p>{message.body}</p><small>{formatTime(message.createdAt)} · {message.status}</small></div>)}{detail.outbox?.filter((item: any) => item.status === "draft").map((item: any) => <div key={item.id} className="message pending"><p>Salida pendiente: {previewPayload(item.payload)}</p><small>Esperando aprobación</small></div>)}</div>
       <div className="state-strip"><span>Estado</span><strong>{humanState(active.state)}</strong><small>{detail.events?.length ?? 0} eventos registrados</small></div>
+      {active.state === "RECEIPT_APPROVED" && <div className="audit-strip"><div><strong>Conciliación manual pendiente</strong><small>La IA aprobó el documento; confirma ahora si el dinero aparece en el banco.</small></div><button className="button secondary" onClick={() => { const declared = detail.conversation?.domain?.declaredAmount ?? 97; const value = window.prompt("Monto conciliado en MXN", String(declared)); if (value === null) return; const amount = Number(value); if (!Number.isFinite(amount) || amount <= 0) return; if (window.confirm(`¿Confirmar que recibiste $${amount.toFixed(2)} MXN?`)) void mutate(`/api/conversations/${active.id}/audit`, jsonOptions("POST", { confirm: true, result: "reconciled", reconciledAmount: amount }), "Pago conciliado"); }}>Marcar recibido</button><button className="button ghost danger-text" onClick={() => { if (window.confirm("¿Marcar este comprobante como rechazado después de la auditoría?")) void mutate(`/api/conversations/${active.id}/audit`, jsonOptions("POST", { confirm: true, result: "rejected" }), "Comprobante rechazado"); }}>Rechazar</button></div>}
       <div className="composer"><textarea value={manual} onChange={(event) => setManual(event.target.value)} placeholder={active.humanControl ? "Escribe una respuesta manual…" : "Toma control humano para responder"} disabled={!active.humanControl} /><button className="button primary" disabled={!active.humanControl || !manual.trim()} onClick={async () => { await mutate(`/api/conversations/${active.id}/messages`, jsonOptions("POST", { body: manual }), "Respuesta agregada a revisión"); setManual(""); }}>Agregar a salida</button></div>
     </>}</section>
     <aside className="detail-panel">{active && detail ? <><p className="eyebrow">Contexto</p><h3>{active.displayName ?? "Contacto QA"}</h3><Info label="Estado" value={humanState(active.state)} /><Info label="Flujo" value={data.flows.find((flow) => flow.id === active.flowId)?.name ?? "Sin asignar"} /><Info label="Control" value={active.humanControl ? "Humano" : "Automático"} /><Info label="Última actividad" value={relativeTime(active.lastMessageAt)} /><div className="event-mini"><strong>Últimos eventos</strong>{detail.events?.slice(-5).reverse().map((event: any) => <div key={event.id}><span className="event-dot" /><p>{event.type}</p><time>{formatTime(event.createdAt)}</time></div>)}</div></> : null}</aside>

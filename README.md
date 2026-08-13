@@ -52,6 +52,8 @@ La integración usa Responses API y salidas estructuradas.
 
 La clave se configura exclusivamente como `OPENAI_API_KEY` dentro de `.env` o
 del gestor de secretos del servidor. Los valores `.env` están ignorados por Git.
+Una clave recortada o placeholder se reporta como no configurada; para validar
+el vendedor hay que observar un evento `ai.seller.completed`, no sólo el healthcheck.
 
 ## Arranque local
 
@@ -110,13 +112,17 @@ un proceso permanente y una sesión durable.
 Consulta [DEPLOYMENT.md](./DEPLOYMENT.md) para el procedimiento. El despliegue
 real requiere un VPS y un dominio bajo tu control.
 
+El Centro de operaciones incluye un checklist de readiness. También puedes
+validar el servidor con `npm run preflight`; en producción acepta `APP_URL`,
+`APP_AUTH_USER` y `APP_AUTH_PASSWORD` como variables del comando.
+
 ## Calidad
 
 ```bash
 npm run qa
 npm run lint --prefix apps/dashboard
 npm test --prefix apps/dashboard
-docker compose config
+ENV_FILE=.env.production.example docker compose --env-file .env.production.example config --quiet
 ```
 
 ## Riesgo de OpenWA
@@ -125,3 +131,7 @@ OpenWA es un transporte no oficial y arrastra dependencias antiguas con alertas
 de seguridad. Mantén un número dedicado, kill switch, acceso privado
 y copias del volumen. Para producción autorizada a mayor escala, sustituye el
 adaptador por WhatsApp Cloud API sin cambiar el motor de flujos.
+
+`DATA_RETENTION_DAYS` purga únicamente los archivos y registros de comprobantes;
+la retención de mensajes, eventos, contactos y outbox debe definirse antes de
+tráfico público.

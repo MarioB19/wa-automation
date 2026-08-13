@@ -99,12 +99,28 @@ export interface AiRuntimeStatus {
   keyHint: string | null;
 }
 
+export interface DeploymentReadinessCheck {
+  id: string;
+  label: string;
+  phase: "server" | "phone";
+  status: "pass" | "pending" | "fail";
+  detail: string;
+}
+
+export interface DeploymentReadiness {
+  serverReady: boolean;
+  phoneReady: boolean;
+  generatedAt: number;
+  checks: DeploymentReadinessCheck[];
+}
+
 export interface ConversationRecord {
   id: string;
   contactRef: string;
   contactMasked: string;
   displayName: string | null;
   flowId: string | null;
+  flowVersion: number | null;
   state: Conversation["state"];
   domain: Conversation;
   humanControl: boolean;

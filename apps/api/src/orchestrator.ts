@@ -8,6 +8,7 @@ import {
   type InboundIntent,
   type ReceiptAnalysis,
   type TimerKind,
+  type FlowTimingMs,
 } from "../../../packages/domain/src/index.js";
 import type { SessionManager } from "../../worker/src/session-manager.js";
 import type { FlowAsset, FlowDefinition, InboundEnvelope } from "./types.js";
@@ -26,6 +27,12 @@ export class Orchestrator {
   ) {
     session.onInbound((input) => this.handleInbound(input));
     session.setContactAuthorizer((contactRef) => this.store.isContactAllowed(contactRef));
+    session.setMediaAuthorizer((contactRef) =>
+      this.store.reserveReceiptMediaAttempt(
+        contactRef,
+        Number(process.env.RECEIPT_MEDIA_MAX_PER_CONTACT_HOUR ?? 4) || 4,
+      ),
+    );
   }
 
   start(): void {
@@ -76,18 +83,26 @@ export class Orchestrator {
       (envelope.type === "image" || envelope.type === "document") &&
       isReceiptEligible(conversation.domain.state)
     ) {
+      if (!envelope.mediaSha256 || !envelope.mediaPath) {
+        this.store.event(
+          "receipt.media_unavailable",
+          { providerMessageId: envelope.providerMessageId },
+          conversation.id,
+        );
+        this.notify("receipt.media_error", { conversationId: conversation.id });
+        return;
+      }
       await this.applyInput(conversation.id, {
         id: `${envelope.providerMessageId}:receipt`,
         type: "inbound_receipt",
         at: envelope.at,
         providerMessageId: envelope.providerMessageId,
-        mediaSha256:
-          envelope.mediaSha256 ?? this.store.privacy.hash(envelope.providerMessageId),
+        mediaSha256: envelope.mediaSha256,
       });
       return;
     }
 
-    if (!conversation.flowId || !this.store.getFlow(conversation.flowId, "active")) return;
+    if (!conversationFlow(this.store, conversation)) return;
     const classified = await this.classifyInboundText(
       conversation,
       envelope.body,
@@ -105,7 +120,8 @@ export class Orchestrator {
   async applyInput(conversationId: string, input: DomainInput): Promise<void> {
     const record = this.store.getConversation(conversationId);
     if (!record) throw new Error("Conversation not found");
-    const output = transition(record.domain, input);
+    const flow = conversationFlow(this.store, record);
+    const output = transition(record.domain, input, flow ? flowTiming(flow) : undefined);
     if (output.duplicate) return;
     this.store.updateConversationDomain(conversationId, output.conversation);
     this.store.event(
@@ -180,9 +196,8 @@ export class Orchestrator {
   private async materializeEffect(conversationId: string, effect: DomainEffect): Promise<void> {
     const conversation = this.store.getConversation(conversationId);
     if (!conversation?.flowId) return;
-    const flowRecord = this.store.getFlow(conversation.flowId, "active");
-    if (!flowRecord) return;
-    const flow = flowRecord.definition;
+    const flow = conversationFlow(this.store, conversation);
+    if (!flow) return;
 
     switch (effect.type) {
       case "send_copy": {
@@ -299,14 +314,14 @@ export class Orchestrator {
     if (
       this.store.countRecentEvents(
         conversation.id,
-        "seller.ai_response",
+        "ai.seller.started",
         Date.now() - 60 * 60 * 1_000,
       ) >= hourlyLimit
     ) {
       this.store.event("seller.ai_rate_limited", { hourlyLimit }, conversation.id);
       return fallbackSellerReply(conversation.domain.state);
     }
-    const flow = this.store.getFlow(conversation.flowId, "active")?.definition;
+    const flow = conversationFlow(this.store, conversation);
     if (!flow) return fallbackSellerReply(conversation.domain.state);
     const config = flowAi(flow);
     if (!config.sellerEnabled || !this.ai.status().configured) {
@@ -314,6 +329,11 @@ export class Orchestrator {
     }
 
     const startedAt = Date.now();
+    this.store.event(
+      "ai.seller.started",
+      { model: config.sellerModel },
+      conversation.id,
+    );
     try {
       const history = this.store.getRecentMessages(conversation.id, 10);
       const decision = await this.ai.answerSeller({
@@ -353,6 +373,26 @@ export class Orchestrator {
   ): Promise<void> {
     const media = this.store.getInboundMedia(effect.providerMessageId);
     const config = flowAi(flow);
+    const hourlyLimit = Math.max(
+      1,
+      Math.min(20, Number(process.env.AI_MAX_RECEIPT_CALLS_PER_CONTACT_HOUR ?? 4) || 4),
+    );
+    if (
+      this.store.countRecentEvents(
+        conversationId,
+        "receipt.ai_started",
+        Date.now() - 60 * 60 * 1_000,
+      ) >= hourlyLimit
+    ) {
+      this.store.event("receipt.ai_rate_limited", { hourlyLimit }, conversationId);
+      await this.applyReceiptDecision(
+        conversationId,
+        effect,
+        emptyReceipt("receipt_ai_rate_limited"),
+        "human_review",
+      );
+      return;
+    }
     this.store.event(
       "receipt.ai_started",
       { mediaSha256: effect.mediaSha256, model: config.receiptModel },
@@ -590,4 +630,22 @@ function redactSecretTemplate(template: string): string {
 
 function safeError(error: unknown): string {
   return error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500);
+}
+
+function flowTiming(flow: FlowDefinition): FlowTimingMs {
+  return {
+    paymentDelayMs: Math.max(0, flow.timing.paymentDelayMinutes) * 60 * 1_000,
+    remarketing1DelayMs: Math.max(0, flow.timing.remarketing1Hours) * 60 * 60 * 1_000,
+    remarketing2DelayMs: Math.max(0, flow.timing.remarketing2Hours) * 60 * 60 * 1_000,
+  };
+}
+
+function conversationFlow(
+  store: Store,
+  conversation: NonNullable<ReturnType<Store["getConversation"]>>,
+): FlowDefinition | undefined {
+  if (!conversation.flowId) return undefined;
+  return conversation.flowVersion
+    ? store.getFlowVersion(conversation.flowId, conversation.flowVersion)?.definition
+    : store.getFlow(conversation.flowId, "active")?.definition;
 }

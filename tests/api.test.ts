@@ -6,6 +6,8 @@ import { Orchestrator } from "../apps/api/src/orchestrator.js";
 import { Store } from "../apps/api/src/store.js";
 import { SessionManager } from "../apps/worker/src/session-manager.js";
 import type { AiProvider } from "../apps/api/src/ai-service.js";
+import { looksLikeUsableOpenAIKey } from "../apps/api/src/ai-service.js";
+import { buildDeploymentReadiness } from "../apps/api/src/readiness.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -16,6 +18,11 @@ afterEach(() => {
 });
 
 describe("M2/M3 persistence and safety", () => {
+  it("no presenta una clave OpenAI recortada como configurada", () => {
+    expect(looksLikeUsableOpenAIKey("sk-proj------xxxxxx")).toBe(false);
+    expect(looksLikeUsableOpenAIKey(`sk-proj-${"a".repeat(48)}`)).toBe(true);
+  });
+
   it("persists versioned flows and never stores an allowlisted phone in plaintext", () => {
     const { store, directory } = testStore();
     store.addAllowlist("5215551234567", "Brandon QA");
@@ -31,6 +38,83 @@ describe("M2/M3 persistence and safety", () => {
     expect(store.getFlow(flow.id, "active")?.definition.copy.gate1).not.toBe("Nueva G1");
     store.publishFlow(flow.id);
     expect(store.getFlow(flow.id, "active")?.definition.copy.gate1).toBe("Nueva G1");
+    store.close();
+  });
+
+  it("pins each conversation to the flow version that activated it", async () => {
+    const { store } = testStore();
+    const session = new SessionManager();
+    session.useSimulator();
+    const orchestrator = new Orchestrator(store, session, () => undefined);
+    const contactRef = "5215551000090";
+    store.addAllowlist(contactRef, "Pinned flow");
+    store.updateSettings({ operatingMode: "closed_loop", globalKillSwitch: true });
+
+    await orchestrator.handleInbound({
+      providerMessageId: "pin-start",
+      contactRef,
+      body: "costura",
+      type: "text",
+      at: 1_000,
+    });
+    const conversation = store.listConversations()[0]!;
+    const flow = store.listFlows()[0]!;
+    const draft = store.getFlow(flow.id, "draft")!;
+    draft.definition.copy.gate2 = "COPY NUEVO QUE NO DEBE MEZCLARSE";
+    store.saveFlowDraft(flow.id, draft.definition);
+    store.publishFlow(flow.id);
+
+    await orchestrator.handleInbound({
+      providerMessageId: "pin-profile",
+      contactRef,
+      body: "Estoy aprendiendo",
+      type: "text",
+      at: 2_000,
+    });
+
+    expect(store.getConversation(conversation.id)?.flowVersion).toBe(1);
+    expect(
+      (store.listOutbox() as Array<{ payload: { body?: string } }>).some((item) =>
+        item.payload.body?.includes("COPY NUEVO"),
+      ),
+    ).toBe(false);
+    store.close();
+  });
+
+  it("requires the exact nine readable flow assets for readiness", () => {
+    const { store, directory } = testStore();
+    const flow = store.listFlows()[0]!;
+    const draft = store.getFlow(flow.id, "draft")!;
+    const assets = [
+      ...draft.definition.assets.afterGate1,
+      ...draft.definition.assets.afterGate2,
+      ...draft.definition.assets.deliveryBundle,
+    ];
+    for (const asset of assets) {
+      const path = join(directory, `${asset.id}.bin`);
+      writeFileSync(path, Buffer.from(asset.id));
+      asset.path = path;
+    }
+    store.saveFlowDraft(flow.id, draft.definition);
+    store.publishFlow(flow.id);
+
+    const ready = buildDeploymentReadiness({
+      store,
+      ai: fakeAi().status(),
+      session: new SessionManager().useSimulator(),
+    });
+    expect(ready.checks.find((check) => check.id === "flow_assets")?.status).toBe("pass");
+
+    const broken = store.getFlow(flow.id, "draft")!;
+    broken.definition.assets.afterGate1[0]!.path = directory;
+    store.saveFlowDraft(flow.id, broken.definition);
+    store.publishFlow(flow.id);
+    const notReady = buildDeploymentReadiness({
+      store,
+      ai: fakeAi().status(),
+      session: new SessionManager().useSimulator(),
+    });
+    expect(notReady.checks.find((check) => check.id === "flow_assets")?.status).toBe("pending");
     store.close();
   });
 
@@ -170,6 +254,69 @@ describe("M2/M3 persistence and safety", () => {
     store.close();
   });
 
+  it("enforces the seller AI hourly limit", async () => {
+    const previousLimit = process.env.AI_MAX_SELLER_CALLS_PER_CONTACT_HOUR;
+    process.env.AI_MAX_SELLER_CALLS_PER_CONTACT_HOUR = "1";
+    const { store } = testStore();
+    const session = new SessionManager();
+    session.useSimulator();
+    let calls = 0;
+    const ai = fakeAi();
+    const countedAi: AiProvider = {
+      ...ai,
+      answerSeller: async (input) => {
+        calls += 1;
+        if (calls === 1) throw new Error("temporary OpenAI failure");
+        return ai.answerSeller(input);
+      },
+    };
+    const orchestrator = new Orchestrator(store, session, () => undefined, countedAi);
+    const contactRef = "5215551000013";
+    store.addAllowlist(contactRef, "Seller limit");
+    store.updateSettings({ operatingMode: "closed_loop", globalKillSwitch: true });
+
+    await orchestrator.handleInbound({
+      providerMessageId: "limit-start",
+      contactRef,
+      body: "costura",
+      type: "text",
+      at: 1_000,
+    });
+    await orchestrator.handleInbound({
+      providerMessageId: "limit-profile",
+      contactRef,
+      body: "Estoy aprendiendo",
+      type: "text",
+      at: 2_000,
+    });
+    await orchestrator.handleInbound({
+      providerMessageId: "limit-question-1",
+      contactRef,
+      body: "¿Vienen en PDF?",
+      type: "text",
+      at: Date.now(),
+    });
+    await orchestrator.handleInbound({
+      providerMessageId: "limit-question-2",
+      contactRef,
+      body: "¿Cómo se descargan?",
+      type: "text",
+      at: Date.now() + 1,
+    });
+
+    expect(calls).toBe(1);
+    expect(
+      store.countRecentEvents(
+        store.listConversations()[0]!.id,
+        "ai.seller.started",
+        Date.now() - 60 * 60 * 1_000,
+      ),
+    ).toBe(1);
+    store.close();
+    if (previousLimit === undefined) delete process.env.AI_MAX_SELLER_CALLS_PER_CONTACT_HOUR;
+    else process.env.AI_MAX_SELLER_CALLS_PER_CONTACT_HOUR = previousLimit;
+  });
+
   it("analyzes a receipt with AI and keeps reconciliation as a separate manual state", async () => {
     const { store, directory } = testStore();
     const session = new SessionManager();
@@ -209,6 +356,35 @@ describe("M2/M3 persistence and safety", () => {
 
     expect(store.getConversation(id)?.state).toBe("RECEIPT_APPROVED");
     expect(store.getConversation(id)?.domain.reconciledAt).toBeNull();
+    store.close();
+  });
+
+  it("reserves receipt upload attempts atomically before media is stored", async () => {
+    const { store } = testStore();
+    const session = new SessionManager();
+    session.useSimulator();
+    const orchestrator = new Orchestrator(store, session, () => undefined, fakeAi());
+    const contactRef = "5215551000091";
+    store.addAllowlist(contactRef, "Media quota");
+    store.updateSettings({ operatingMode: "closed_loop", globalKillSwitch: true });
+    await orchestrator.handleInbound({
+      providerMessageId: "quota-start",
+      contactRef,
+      body: "costura",
+      type: "text",
+      at: 1_000,
+    });
+    const id = store.listConversations()[0]!.id;
+    await orchestrator.applyInput(id, { id: "q-profile", type: "inbound_text", intent: "reply", at: 2_000 });
+    await orchestrator.applyInput(id, { id: "q-pitch", type: "inbound_text", intent: "affirmative", at: 3_000 });
+    await orchestrator.applyInput(id, { id: "q-agreement", type: "inbound_text", intent: "accept_agreement", at: 4_000 });
+    await orchestrator.applyInput(id, { id: "q-delivery", type: "delivery_completed", deliveredCount: 5, at: 5_000 });
+    await orchestrator.applyInput(id, { id: "q-payment-job", type: "timer_fired", timer: "send_payment_instructions", at: 6_000 });
+    await orchestrator.applyInput(id, { id: "q-payment-sent", type: "payment_instructions_sent", at: 7_000 });
+
+    expect(store.reserveReceiptMediaAttempt(contactRef, 2)).toBe(true);
+    expect(store.reserveReceiptMediaAttempt(contactRef, 2)).toBe(true);
+    expect(store.reserveReceiptMediaAttempt(contactRef, 2)).toBe(false);
     store.close();
   });
 });

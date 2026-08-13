@@ -30,7 +30,7 @@ export const DEFAULT_COSTURA_FLOW: FlowDefinition = {
     postReceiptSuccess:
       "✅ Recibí y aprobé tu comprobante. Gracias por cumplir tu palabra 💛",
     paymentInstructions:
-      "Tal como acordamos, puedes hacer la transferencia con los datos bancarios configurados para este flujo. Después mándame el comprobante por aquí.",
+      "Tal como acordamos, puedes hacer la transferencia por 97 MXN:\n\nBanco: {{BANK}}\nTitular: {{HOLDER}}\nCLABE: {{CLABE}}\n\nDespués mándame el comprobante por aquí.",
   },
   assets: {
     afterGate1: [

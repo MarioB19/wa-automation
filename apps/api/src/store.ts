@@ -133,6 +133,53 @@ export class Store {
     return this.getSettings().contactPolicy === "all_inbound" || this.isAllowlisted(contactRef);
   }
 
+  reserveReceiptMediaAttempt(contactRef: string, maxPerHour = 4): boolean {
+    const conversation = this.one<{ id: string; state: string }>(
+      `SELECT id, state FROM conversations
+       WHERE contact_hash = ?
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+      this.privacy.hash(normalizeContact(contactRef)),
+    );
+    if (
+      !conversation ||
+      ![
+        "PAYMENT_INSTRUCTIONS_SENT",
+        "REMARKETING_1_SENT",
+        "CLOSED_UNPAID",
+        "AWAITING_RECEIPT_RETRY",
+      ].includes(conversation.state)
+    ) {
+      return false;
+    }
+    const limit = Math.max(1, Math.min(20, maxPerHour));
+    const since = Date.now() - 60 * 60 * 1_000;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const recent = this.one<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM events
+         WHERE conversation_id = ? AND type = 'receipt.media_download_attempted'
+           AND created_at >= ?`,
+        conversation.id,
+        since,
+      )?.count ?? 0;
+      if (recent >= limit) {
+        this.db.exec("ROLLBACK");
+        return false;
+      }
+      this.event(
+        "receipt.media_download_attempted",
+        { limit, attempt: recent + 1 },
+        conversation.id,
+      );
+      this.db.exec("COMMIT");
+      return true;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   countRecentEvents(conversationId: string, type: string, since: number): number {
     return this.one<{ count: number }>(
       "SELECT COUNT(*) AS count FROM events WHERE conversation_id = ? AND type = ? AND created_at >= ?",
@@ -205,6 +252,27 @@ export class Store {
       ? {
           id,
           version: number,
+          definition: withFlowDefaults(JSON.parse(row.definition_json)),
+          publishedAt: row.published_at,
+        }
+      : null;
+  }
+
+  getFlowVersion(id: string, version: number): {
+    id: string;
+    version: number;
+    definition: FlowDefinition;
+    publishedAt: number | null;
+  } | null {
+    const row = this.one<{ definition_json: string; published_at: number | null }>(
+      "SELECT definition_json, published_at FROM flow_versions WHERE flow_id = ? AND version = ?",
+      id,
+      version,
+    );
+    return row
+      ? {
+          id,
+          version,
           definition: withFlowDefaults(JSON.parse(row.definition_json)),
           publishedAt: row.published_at,
         }
@@ -306,17 +374,19 @@ export class Store {
     return flow.draft_version;
   }
 
-  matchFlow(body: string): { id: string; definition: FlowDefinition } | null {
-    for (const flow of this.listFlows().filter((item) => item.enabled)) {
+  matchFlow(body: string): { id: string; version: number; definition: FlowDefinition } | null {
+    let fallback: { id: string; version: number; definition: FlowDefinition } | null = null;
+    for (const flow of this.listFlows()) {
       const active = this.getFlow(flow.id, "active");
-      if (active && matchesAny(body, active.definition.activationRules)) {
-        return { id: flow.id, definition: active.definition };
+      if (!active?.definition.enabled) continue;
+      if (active.definition.isDefault) {
+        fallback = { id: flow.id, version: active.version, definition: active.definition };
+      }
+      if (matchesAny(body, active.definition.activationRules)) {
+        return { id: flow.id, version: active.version, definition: active.definition };
       }
     }
-    const fallback = this.listFlows().find((flow) => flow.enabled && flow.isDefault);
-    if (!fallback) return null;
-    const active = this.getFlow(fallback.id, "active");
-    return active ? { id: fallback.id, definition: active.definition } : null;
+    return fallback;
   }
 
   recordInbound(envelope: InboundEnvelope): { duplicate: boolean; conversation: ConversationRecord } {
@@ -343,9 +413,9 @@ export class Store {
       this.db
         .prepare(
           `INSERT INTO conversations
-            (id, contact_hash, contact_cipher, contact_masked, display_name, flow_id,
+            (id, contact_hash, contact_cipher, contact_masked, display_name, flow_id, flow_version,
              state, domain_json, human_control, last_message_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
         )
         .run(
           id,
@@ -354,6 +424,7 @@ export class Store {
           this.privacy.mask(normalized),
           envelope.displayName ?? null,
           flow?.id ?? null,
+          flow?.version ?? null,
           domain.state,
           JSON.stringify(domain),
           envelope.at,
@@ -426,6 +497,7 @@ export class Store {
       contact_masked: string;
       display_name: string | null;
       flow_id: string | null;
+      flow_version: number | null;
       state: Conversation["state"];
       human_control: number;
       last_message_at: number;
@@ -433,7 +505,7 @@ export class Store {
       updated_at: number;
       unread: number;
     }>(
-      `SELECT c.id, c.contact_masked, c.display_name, c.flow_id, c.state,
+      `SELECT c.id, c.contact_masked, c.display_name, c.flow_id, c.flow_version, c.state,
               c.human_control, c.last_message_at, c.created_at, c.updated_at,
               SUM(CASE WHEN m.direction = 'inbound' AND m.status = 'received' THEN 1 ELSE 0 END) AS unread
        FROM conversations c
@@ -445,6 +517,7 @@ export class Store {
       contactMasked: row.contact_masked,
       displayName: row.display_name,
       flowId: row.flow_id,
+      flowVersion: row.flow_version,
       state: row.state,
       humanControl: row.human_control === 1,
       lastMessageAt: row.last_message_at,
@@ -461,6 +534,7 @@ export class Store {
       contact_masked: string;
       display_name: string | null;
       flow_id: string | null;
+      flow_version: number | null;
       state: Conversation["state"];
       domain_json: string;
       human_control: number;
@@ -475,6 +549,7 @@ export class Store {
           contactMasked: row.contact_masked,
           displayName: row.display_name,
           flowId: row.flow_id,
+          flowVersion: row.flow_version,
           state: row.state,
           domain: JSON.parse(row.domain_json),
           humanControl: row.human_control === 1,
@@ -687,6 +762,28 @@ export class Store {
     };
   }
 
+  expiredReceiptMediaPaths(cutoff: number): string[] {
+    return this.all<{ media_path: string }>(
+      `SELECT DISTINCT old.media_path
+       FROM inbound_media old
+       WHERE old.created_at < ?
+         AND NOT EXISTS (
+           SELECT 1 FROM inbound_media current
+           WHERE current.media_path = old.media_path AND current.created_at >= ?
+         )`,
+      cutoff,
+      cutoff,
+    ).map((row) => row.media_path);
+  }
+
+  purgeExpiredReceiptMediaRows(cutoff: number): number {
+    const result = this.db.prepare("DELETE FROM inbound_media WHERE created_at < ?").run(cutoff);
+    if (result.changes > 0) {
+      this.event("retention.receipt_media_purged", { count: result.changes, cutoff });
+    }
+    return result.changes;
+  }
+
   close(): void {
     this.db.close();
   }
@@ -733,6 +830,7 @@ export class Store {
         contact_masked TEXT NOT NULL,
         display_name TEXT,
         flow_id TEXT REFERENCES flows(id),
+        flow_version INTEGER,
         state TEXT NOT NULL,
         domain_json TEXT NOT NULL,
         human_control INTEGER NOT NULL DEFAULT 0,
@@ -805,6 +903,10 @@ export class Store {
       CREATE INDEX IF NOT EXISTS idx_events_conversation_created
         ON events(conversation_id, created_at);
     `);
+    const conversationColumns = this.all<{ name: string }>("PRAGMA table_info(conversations)");
+    if (!conversationColumns.some((column) => column.name === "flow_version")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN flow_version INTEGER");
+    }
     this.db.exec("PRAGMA optimize");
   }
 
@@ -813,13 +915,62 @@ export class Store {
       operatingMode: "shadow",
       outboxMode: "preview",
       contactPolicy: process.env.CONTACT_POLICY === "all_inbound" ? "all_inbound" : "allowlist",
-      globalKillSwitch: "true",
+      globalKillSwitch: process.env.GLOBAL_KILL_SWITCH === "false" ? "false" : "true",
       sessionId: process.env.OPENWA_SESSION_ID ?? "vibe-wa-qa",
     };
     const setting = this.db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)");
     for (const [key, value] of Object.entries(defaults)) setting.run(key, value);
     const count = this.one<{ count: number }>("SELECT COUNT(*) AS count FROM flows")?.count ?? 0;
     if (count === 0) this.createFlow(DEFAULT_COSTURA_FLOW);
+    else this.upgradeLegacyDefaultPaymentCopy();
+  }
+
+  private upgradeLegacyDefaultPaymentCopy(): void {
+    const legacy =
+      "Tal como acordamos, puedes hacer la transferencia con los datos bancarios configurados para este flujo. Después mándame el comprobante por aquí.";
+    const flow = this.one<{ id: string }>(
+      "SELECT id FROM flows WHERE slug = 'costura-acuerdo-v2'",
+    );
+    if (!flow) return;
+
+    const active = this.getFlow(flow.id, "active");
+    const draft = this.getFlow(flow.id, "draft");
+    if (!active || !draft || active.definition.copy.paymentInstructions !== legacy) return;
+
+    const expectedRecoveredDraft: FlowDefinition = {
+      ...active.definition,
+      copy: {
+        ...active.definition.copy,
+        paymentInstructions: DEFAULT_COSTURA_FLOW.copy.paymentInstructions,
+      },
+    };
+    if (
+      draft.version === active.version + 1 &&
+      JSON.stringify(draft.definition) === JSON.stringify(expectedRecoveredDraft)
+    ) {
+      this.publishFlow(flow.id);
+      this.event("flow.default_payment_copy_upgraded", {
+        fromVersion: active.version,
+        toVersion: draft.version,
+        recovered: true,
+      });
+      return;
+    }
+    if (active.version !== draft.version || draft.definition.copy.paymentInstructions !== legacy) return;
+
+    const definition: FlowDefinition = {
+      ...draft.definition,
+      copy: {
+        ...draft.definition.copy,
+        paymentInstructions: DEFAULT_COSTURA_FLOW.copy.paymentInstructions,
+      },
+    };
+    const version = this.saveFlowDraft(flow.id, definition);
+    this.publishFlow(flow.id);
+    this.event("flow.default_payment_copy_upgraded", {
+      fromVersion: draft.version,
+      toVersion: version,
+    });
   }
 
   private clearOtherDefaults(id: string): void {

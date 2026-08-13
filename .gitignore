@@ -9,4 +9,5 @@ data/
 session/
 receipts/
 *.log
+vibe-conversa-data*.tgz
 .wrangler/

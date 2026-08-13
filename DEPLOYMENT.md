@@ -15,7 +15,11 @@ hosting mantiene Chromium, OpenWA, scheduler y SQLite funcionando continuamente.
 
 ## Configuración
 
-1. Copia `.env.production.example` como `.env.production`.
+1. Copia `.env.production.example` como `.env.production` y restringe su lectura:
+
+   ```bash
+   install -m 600 .env.production.example .env.production
+   ```
 2. Configura `APP_DOMAIN`, datos bancarios y la clave de OpenAI.
    Mantén `CONTACT_POLICY=all_inbound` para atención pública o usa `allowlist`
    durante el QA. El modelo económico predeterminado es `gpt-5-nano`.
@@ -25,14 +29,57 @@ hosting mantiene Chromium, OpenWA, scheduler y SQLite funcionando continuamente.
    docker run --rm caddy:2-alpine caddy hash-password --plaintext 'TU_PASSWORD'
    ```
 
-4. Guarda el resultado en `ADMIN_PASSWORD_HASH`.
-5. Arranca la aplicación:
+4. Guarda el resultado entre comillas simples en `ADMIN_PASSWORD_HASH`; así los
+   caracteres `$` del hash no se interpretan al cargar el archivo.
+5. Valida configuración, construye y arranca:
 
    ```bash
-   docker compose up -d --build
+   docker compose --env-file .env.production config --quiet
+   docker compose --env-file .env.production build --pull
+   docker compose --env-file .env.production up -d
    ```
 
-6. Abre el dominio, inicia sesión y escanea el QR.
+6. Abre el dominio e inicia sesión. En **Flujos → Archivos**, carga los 9
+   archivos requeridos y publica la versión. Verifica también que el mensaje
+   bancario conserve `{{BANK}}`, `{{HOLDER}}` y `{{CLABE}}`.
+7. Ejecuta el preflight y, cuando el servidor esté listo, escanea el QR.
+
+> `env_file:` alimenta al contenedor, pero no interpola el dominio ni las
+> credenciales de Caddy. Por eso `--env-file .env.production` es obligatorio en
+> todos los comandos Compose.
+
+## Validación de salida
+
+Ejecuta el preflight contra el dominio protegido sin imprimir secretos:
+
+```bash
+APP_URL=https://conversa.tudominio.com \
+APP_AUTH_USER=brandon \
+APP_AUTH_PASSWORD='TU_PASSWORD' \
+npm run preflight
+```
+
+Ese comando se ejecuta desde una laptop con este repositorio y Node.js. Si el
+VPS sólo tiene Docker, puedes validar internamente la aplicación (sin probar
+Caddy/TLS) con:
+
+```bash
+docker compose --env-file .env.production exec -T app \
+  node scripts/preflight.mjs http://127.0.0.1:8787
+```
+
+El panel muestra el mismo checklist. Primero debe quedar **Servidor listo**;
+después conecta el número para obtener **E2E con teléfono listo**. La verificación
+funcional es:
+
+1. kill switch encendido, Preview y allowlist;
+2. mensaje desde un segundo teléfono en Shadow, sin respuesta;
+3. Closed loop, desactivar kill switch y aprobar manualmente G1;
+4. recorrer G1 → G2 → G3 → entrega 5/5;
+5. esperar el delay configurado y confirmar que sale la CLABE correcta;
+6. enviar comprobante y revisar el evento `receipt.ai_completed`;
+7. conciliar o rechazar manualmente desde la conversación;
+8. reiniciar `app` y comprobar que OpenWA reconecta con la sesión persistida.
 
 ## Persistencia
 
@@ -48,16 +95,24 @@ No recrees el volumen en una actualización. Realiza un respaldo antes de cada
 cambio importante:
 
 ```bash
-docker run --rm -v vibe-conversa_vibe_conversa_data:/data -v "$PWD":/backup alpine \
-  tar czf /backup/vibe-conversa-data.tgz -C /data .
+docker compose --env-file .env.production stop app
+sudo install -d -m 700 /var/backups/vibe-conversa
+docker run --rm -v vibe-conversa_vibe_conversa_data:/data:ro \
+  -v /var/backups/vibe-conversa:/backup alpine \
+  tar czf "/backup/vibe-conversa-data-$(date +%Y%m%d-%H%M%S).tgz" -C /data .
+docker compose --env-file .env.production start app
 ```
+
+El respaldo contiene sesión, comprobantes, base y llave local: nunca lo guardes
+en el repositorio. Cifra la copia offsite y prueba la restauración en un volumen
+separado antes de abrir el número al público.
 
 ## Actualización
 
 ```bash
 git pull --ff-only
-docker compose up -d --build
-docker compose ps
+docker compose --env-file .env.production up -d --build
+docker compose --env-file .env.production ps
 ```
 
 ## Controles obligatorios

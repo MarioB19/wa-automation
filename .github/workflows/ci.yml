@@ -19,3 +19,5 @@ jobs:
       - run: npm run qa
       - run: npm run lint --prefix apps/dashboard
       - run: npm test --prefix apps/dashboard
+      - run: ENV_FILE=.env.production.example docker compose --env-file .env.production.example config --quiet
+      - run: docker build -t vibe-conversa:ci .

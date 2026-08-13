@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { loadEnvFile } from "node:process";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { basename, extname, resolve } from "node:path";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { basename, extname, resolve, sep } from "node:path";
 import { Orchestrator } from "./orchestrator.js";
+import { buildDeploymentReadiness } from "./readiness.js";
 import { Store } from "./store.js";
 import type { ApiEvent, FlowDefinition } from "./types.js";
 import { SessionManager } from "../../worker/src/session-manager.js";
@@ -29,6 +30,9 @@ function notify(type: string, payload: unknown): void {
 
 const orchestrator = new Orchestrator(store, session, notify);
 orchestrator.start();
+runRetention();
+const retentionTimer = setInterval(runRetention, 6 * 60 * 60 * 1_000);
+retentionTimer.unref();
 session.on("changed", (snapshot) => notify("session.changed", snapshot));
 session.on("media-error", (payload) => notify("receipt.media_error", payload));
 
@@ -62,6 +66,10 @@ const server = createServer(async (request, response) => {
       });
     }
 
+    if (request.method === "GET" && path === "/api/readiness") {
+      return json(response, 200, readiness());
+    }
+
     if (request.method === "GET" && path === "/api/bootstrap") {
       return json(response, 200, bootstrap());
     }
@@ -87,6 +95,7 @@ const server = createServer(async (request, response) => {
     }
 
     if (request.method === "POST" && path === "/api/session/simulator") {
+      await session.disconnect();
       return json(response, 200, session.useSimulator());
     }
 
@@ -140,6 +149,39 @@ const server = createServer(async (request, response) => {
       store.setHumanControl(handoffMatch[1]!, body.enabled === true);
       notify("conversation.updated", { conversationId: handoffMatch[1] });
       return json(response, 200, store.getConversationDetail(handoffMatch[1]!));
+    }
+
+    const auditMatch = path.match(/^\/api\/conversations\/([^/]+)\/audit$/);
+    if (auditMatch && request.method === "POST") {
+      const body = await readJson(request);
+      const conversation = store.getConversation(auditMatch[1]!);
+      if (!conversation) return json(response, 404, { error: "Conversation not found" });
+      if (conversation.state !== "RECEIPT_APPROVED") {
+        return json(response, 409, { error: "The receipt is not awaiting manual audit" });
+      }
+      if (body.confirm !== true) {
+        return json(response, 400, { error: "Explicit confirmation required" });
+      }
+      if (body.result !== "reconciled" && body.result !== "rejected") {
+        return json(response, 400, { error: "Result must be reconciled or rejected" });
+      }
+      const reconciledAmount = Number(body.reconciledAmount);
+      if (
+        body.result === "reconciled" &&
+        (!Number.isFinite(reconciledAmount) || reconciledAmount <= 0)
+      ) {
+        return json(response, 400, { error: "A positive reconciled amount is required" });
+      }
+      await orchestrator.applyInput(auditMatch[1]!, {
+        id: `audit:${randomUUID()}`,
+        type: "audit_completed",
+        at: Date.now(),
+        result: body.result,
+        ...(body.result === "reconciled" && Number.isFinite(reconciledAmount)
+          ? { reconciledAmount }
+          : {}),
+      });
+      return json(response, 200, store.getConversationDetail(auditMatch[1]!));
     }
 
     const manualMatch = path.match(/^\/api\/conversations\/([^/]+)\/messages$/);
@@ -226,7 +268,11 @@ const server = createServer(async (request, response) => {
 
     if (request.method === "POST" && path === "/api/assets") {
       const filename = safeFilename(String(request.headers["x-filename"] ?? "asset.bin"));
-      const data = await readBuffer(request, 100 * 1024 * 1024);
+      const kind = String(request.headers["x-asset-kind"] ?? "");
+      const mimeType = String(request.headers["content-type"] ?? "application/octet-stream")
+        .split(";")[0]!;
+      const maxBytes = validateAssetUpload(kind, filename, mimeType);
+      const data = await readBuffer(request, maxBytes);
       const directory = resolve("./data/assets");
       mkdirSync(directory, { recursive: true });
       const target = resolve(directory, `${randomUUID()}${extname(filename)}`);
@@ -254,8 +300,14 @@ const server = createServer(async (request, response) => {
         return json(response, 409, { error: "Activa el simulador antes de probar comprobantes" });
       }
       const contactRef = String(request.headers["x-contact-ref"] ?? "").replace(/\D/g, "");
-      if (!store.isContactAllowed(contactRef)) {
-        return json(response, 403, { error: "El número no está autorizado por la política activa" });
+      const mediaLimit = Number(process.env.RECEIPT_MEDIA_MAX_PER_CONTACT_HOUR ?? 4) || 4;
+      if (
+        !store.isContactAllowed(contactRef) ||
+        !store.reserveReceiptMediaAttempt(contactRef, mediaLimit)
+      ) {
+        return json(response, 409, {
+          error: "La conversación aún no espera un comprobante o superó el límite de archivos",
+        });
       }
       const filename = safeFilename(String(request.headers["x-filename"] ?? "receipt.jpg"));
       const mimeType = String(request.headers["content-type"] ?? "image/jpeg").split(";")[0]!;
@@ -285,10 +337,14 @@ const server = createServer(async (request, response) => {
 
 server.listen(port, host, () => {
   console.log(`Vibe Conversa API listening on http://${host}:${port}`);
+  if (process.env.OPENWA_ENABLED === "true") {
+    session.startAutoConnect(store.getSettings().sessionId);
+  }
 });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, async () => {
+    clearInterval(retentionTimer);
     orchestrator.stop();
     await session.disconnect();
     store.close();
@@ -306,7 +362,42 @@ function bootstrap(): unknown {
     flows: store.listFlows(),
     conversations: store.listConversations(),
     outbox: store.listOutbox(),
+    readiness: readiness(),
   };
+}
+
+function readiness() {
+  return buildDeploymentReadiness({
+    store,
+    ai: orchestrator.ai.status(),
+    session: session.getSnapshot(),
+  });
+}
+
+function runRetention(): void {
+  const days = Math.max(1, Math.min(365, Number(process.env.DATA_RETENTION_DAYS ?? 30) || 30));
+  const cutoff = Date.now() - days * 24 * 60 * 60 * 1_000;
+  const paths = store.expiredReceiptMediaPaths(cutoff);
+  const root = resolve(process.env.RECEIPT_MEDIA_DIR ?? "./data/receipts");
+  let failed = false;
+  for (const path of paths) {
+    const target = resolve(path);
+    if (!target.startsWith(`${root}${sep}`)) {
+      failed = true;
+      store.event("retention.receipt_media_path_rejected", { path: basename(target) });
+      continue;
+    }
+    try {
+      rmSync(target, { force: true });
+    } catch (error) {
+      failed = true;
+      store.event("retention.receipt_media_delete_failed", {
+        path: basename(target),
+        error: safeError(error),
+      });
+    }
+  }
+  if (!failed) store.purgeExpiredReceiptMediaRows(cutoff);
 }
 
 function applyHeaders(response: ServerResponse): void {
@@ -355,11 +446,62 @@ function validateFlow(input: any): FlowDefinition {
   if (!Array.isArray(input.activationRules) || !input.copy || !input.assets || !input.timing) {
     throw new Error("Flow definition is incomplete");
   }
-  if (input.timing.remarketing2Hours <= input.timing.remarketing1Hours) {
-    throw new Error("RM2 must occur after RM1");
+  const { paymentDelayMinutes, remarketing1Hours, remarketing2Hours } = input.timing;
+  if (
+    ![paymentDelayMinutes, remarketing1Hours, remarketing2Hours].every(
+      (value) => typeof value === "number" && Number.isFinite(value),
+    ) ||
+    paymentDelayMinutes < 0 ||
+    paymentDelayMinutes > 1_440 ||
+    remarketing1Hours <= 0 ||
+    remarketing1Hours > 168 ||
+    remarketing2Hours <= remarketing1Hours ||
+    remarketing2Hours > 720
+  ) {
+    throw new Error("Flow timing is outside the supported range");
   }
-  if (input.assets.deliveryBundle.length !== 5) {
-    throw new Error("Delivery bundle must contain exactly five assets");
+  if (
+    !Array.isArray(input.assets.afterGate1) ||
+    !Array.isArray(input.assets.afterGate2) ||
+    !Array.isArray(input.assets.deliveryBundle) ||
+    !Array.isArray(input.assets.postReceipt) ||
+    input.assets.afterGate1.length !== 2 ||
+    input.assets.afterGate2.length !== 2 ||
+    input.assets.deliveryBundle.length !== 5
+  ) {
+    throw new Error("Flow must contain the 2 + 2 + 5 required assets");
+  }
+  const requiredAssets = [
+    [input.assets.afterGate1, "audio_1", "audio"],
+    [input.assets.afterGate1, "mockup", "image"],
+    [input.assets.afterGate2, "offer", "image"],
+    [input.assets.afterGate2, "audio_2", "audio"],
+    ...Array.from({ length: 5 }, (_, index) => [
+      input.assets.deliveryBundle,
+      `core_${index + 1}`,
+      "document",
+    ]),
+  ] as Array<[any[], string, string]>;
+  if (
+    requiredAssets.some(
+      ([group, id, kind]) => !group.some((asset) => asset?.id === id && asset?.kind === kind),
+    )
+  ) {
+    throw new Error("Flow asset identifiers or kinds are invalid");
+  }
+  const root = resolve("./data/assets");
+  const assets = [
+    ...input.assets.afterGate1,
+    ...input.assets.afterGate2,
+    ...input.assets.deliveryBundle,
+    ...(input.assets.postReceipt ?? []),
+  ];
+  for (const asset of assets) {
+    if (!asset.path) continue;
+    const target = resolve(String(asset.path));
+    if (!target.startsWith(`${root}${sep}`)) {
+      throw new Error("Flow assets must live inside the private asset directory");
+    }
   }
   return input as FlowDefinition;
 }
@@ -385,6 +527,28 @@ function simulationPreview(flow: FlowDefinition): unknown {
 function safeFilename(value: string): string {
   const clean = basename(value).replace(/[^a-zA-Z0-9._-]/g, "-");
   return clean || "asset.bin";
+}
+
+function validateAssetUpload(kind: string, filename: string, mimeType: string): number {
+  const extension = extname(filename).toLocaleLowerCase();
+  if (
+    kind === "audio" &&
+    mimeType.startsWith("audio/") &&
+    [".mp3", ".m4a", ".ogg", ".wav", ".aac"].includes(extension)
+  ) {
+    return 25 * 1024 * 1024;
+  }
+  if (
+    kind === "image" &&
+    ["image/jpeg", "image/png", "image/webp"].includes(mimeType) &&
+    [".jpg", ".jpeg", ".png", ".webp"].includes(extension)
+  ) {
+    return 12 * 1024 * 1024;
+  }
+  if (kind === "document" && mimeType === "application/pdf" && extension === ".pdf") {
+    return 40 * 1024 * 1024;
+  }
+  throw new Error("Tipo de archivo no permitido para este asset");
 }
 
 function safeError(error: unknown): string {

@@ -20,7 +20,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run tests/*.test.ts",
     "test:watch": "vitest tests/*.test.ts",
-    "qa": "npm run typecheck && npm test && npm run build:api"
+    "qa": "npm run typecheck && npm test && npm run build:api",
+    "preflight": "node scripts/preflight.mjs"
   },
   "dependencies": {
     "@open-wa/wa-automate": "4.76.0",

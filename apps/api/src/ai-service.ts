@@ -59,7 +59,7 @@ export class OpenAIService implements AiProvider {
   private readonly client: OpenAI | null;
 
   constructor() {
-    this.client = this.apiKey
+    this.client = looksLikeUsableOpenAIKey(this.apiKey)
       ? new OpenAI({ apiKey: this.apiKey, maxRetries: 2, timeout: 45_000 })
       : null;
   }
@@ -226,4 +226,13 @@ function safeReceiptMime(value: string, path: string): string {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+export function looksLikeUsableOpenAIKey(value: string): boolean {
+  const candidate = value.trim();
+  return (
+    candidate.startsWith("sk-") &&
+    candidate.length >= 40 &&
+    !/x{4,}|-{6,}|reemplazar|placeholder/i.test(candidate)
+  );
 }
