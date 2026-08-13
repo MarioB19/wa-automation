@@ -79,18 +79,24 @@ export const DEFAULT_COSTURA_FLOW: FlowDefinition = {
   },
   ai: {
     sellerEnabled: true,
-    sellerModel: "gpt-5.6-terra",
+    sellerModel: "gpt-5-nano",
     sellerInstructions:
       "Responde como una asesora cálida, clara y honesta de El Taller de Lupita. Ayuda a resolver dudas sin presionar ni inventar beneficios.",
     knowledgeBase:
       "Producto: Costura que Vende. Incluye 100 moldes y 4 bonos. Precio acordado: 97 MXN después de recibir el material. La entrega ocurre únicamente tras aceptar expresamente el acuerdo.",
     maxReplyCharacters: 520,
     receiptEnabled: true,
-    receiptModel: "gpt-5.6-terra",
+    receiptModel: "gpt-5-nano",
   },
 };
 
 export function withFlowDefaults(definition: FlowDefinition): FlowDefinition {
+  const sellerModel = definition.ai?.sellerModel === "gpt-5.6-terra"
+    ? process.env.OPENAI_SELLER_MODEL ?? "gpt-5-nano"
+    : definition.ai?.sellerModel;
+  const receiptModel = definition.ai?.receiptModel === "gpt-5.6-terra"
+    ? process.env.OPENAI_RECEIPT_MODEL ?? "gpt-5-nano"
+    : definition.ai?.receiptModel;
   return {
     ...definition,
     receipt: {
@@ -100,6 +106,8 @@ export function withFlowDefaults(definition: FlowDefinition): FlowDefinition {
     ai: {
       ...DEFAULT_COSTURA_FLOW.ai!,
       ...definition.ai,
+      ...(sellerModel ? { sellerModel } : {}),
+      ...(receiptModel ? { receiptModel } : {}),
     },
   };
 }

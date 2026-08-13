@@ -41,13 +41,20 @@ export class Store {
     return {
       operatingMode: values.operatingMode === "closed_loop" ? "closed_loop" : "shadow",
       outboxMode: values.outboxMode === "automatic" ? "automatic" : "preview",
+      contactPolicy: values.contactPolicy === "all_inbound" ? "all_inbound" : "allowlist",
       globalKillSwitch: values.globalKillSwitch !== "false",
       sessionId: values.sessionId ?? "vibe-wa-qa",
     };
   }
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
-    const allowed = ["operatingMode", "outboxMode", "globalKillSwitch", "sessionId"] as const;
+    const allowed = [
+      "operatingMode",
+      "outboxMode",
+      "contactPolicy",
+      "globalKillSwitch",
+      "sessionId",
+    ] as const;
     const statement = this.db.prepare(
       "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
     );
@@ -120,6 +127,19 @@ export class Store {
       this.privacy.hash(normalizeContact(contactRef)),
     );
     return (row?.count ?? 0) > 0;
+  }
+
+  isContactAllowed(contactRef: string): boolean {
+    return this.getSettings().contactPolicy === "all_inbound" || this.isAllowlisted(contactRef);
+  }
+
+  countRecentEvents(conversationId: string, type: string, since: number): number {
+    return this.one<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM events WHERE conversation_id = ? AND type = ? AND created_at >= ?",
+      conversationId,
+      type,
+      since,
+    )?.count ?? 0;
   }
 
   getContactRefFromConversation(id: string): string | null {
@@ -792,6 +812,7 @@ export class Store {
     const defaults: Record<string, string> = {
       operatingMode: "shadow",
       outboxMode: "preview",
+      contactPolicy: process.env.CONTACT_POLICY === "all_inbound" ? "all_inbound" : "allowlist",
       globalKillSwitch: "true",
       sessionId: process.env.OPENWA_SESSION_ID ?? "vibe-wa-qa",
     };

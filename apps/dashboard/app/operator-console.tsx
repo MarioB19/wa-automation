@@ -20,6 +20,7 @@ interface Session {
 interface Settings {
   operatingMode: "shadow" | "closed_loop";
   outboxMode: "preview" | "automatic";
+  contactPolicy: "allowlist" | "all_inbound";
   globalKillSwitch: boolean;
   sessionId: string;
 }
@@ -131,8 +132,8 @@ interface Bootstrap {
 
 const EMPTY: Bootstrap = {
   summary: { conversations: 0, awaiting: 0, outboxDrafts: 0, humanControl: 0, reconciled: 0 },
-  settings: { operatingMode: "shadow", outboxMode: "preview", globalKillSwitch: true, sessionId: "vibe-wa-qa" },
-  ai: { provider: "openai", configured: false, sellerModel: "gpt-5.6-terra", receiptModel: "gpt-5.6-terra", keyHint: null },
+  settings: { operatingMode: "shadow", outboxMode: "preview", contactPolicy: "all_inbound", globalKillSwitch: true, sessionId: "vibe-wa-qa" },
+  ai: { provider: "openai", configured: false, sellerModel: "gpt-5-nano", receiptModel: "gpt-5-nano", keyHint: null },
   session: { provider: "simulator", status: "idle", sessionId: "vibe-wa-qa", qrDataUrl: null, lastError: null, lastReadyAt: null },
   allowlist: [],
   flows: [],
@@ -152,7 +153,14 @@ export function OperatorConsole() {
   const refresh = useCallback(async () => {
     try {
       const next = await api<Bootstrap>("/api/bootstrap");
-      setData({ ...next, ai: next.ai ?? EMPTY.ai });
+      setData({
+        ...next,
+        settings: {
+          ...next.settings,
+          contactPolicy: next.settings.contactPolicy ?? "allowlist",
+        },
+        ai: next.ai ?? EMPTY.ai,
+      });
       setConnected(true);
       if (!selectedConversation && next.conversations[0]) setSelectedConversation(next.conversations[0].id);
       if (!selectedFlow && next.flows[0]) setSelectedFlow(next.flows[0].id);
@@ -237,7 +245,7 @@ function Header({ tab, data, onRefresh }: { tab: Tab; data: Bootstrap; onRefresh
     inbox: ["Conversaciones", "Mensajes, estado y control humano."],
     outbox: ["Bandeja de salida", "Revisa exactamente qué saldrá antes de enviarlo."],
     flows: ["Constructor de flujos", "Copy, activadores, archivos y tiempos versionados."],
-    settings: ["Configuración y seguridad", "Sesión, allowlist y límites de operación."],
+    settings: ["Configuración y seguridad", "Sesión, cobertura de contactos y límites de operación."],
   };
   return <header className="topbar"><div><p className="eyebrow">Vibe Conversa · Sales OS</p><h1>{titles[tab][0]}</h1><p>{titles[tab][1]}</p></div><div className="top-actions"><span className={`ai-status ${data.ai.configured ? "ready" : "idle"}`}><i />{data.ai.configured ? "OpenAI activo" : "Configura OpenAI"}</span><StatusPill status={data.session.status} label={data.session.provider === "simulator" ? "Simulador" : "WhatsApp"} /><button className="icon-button" aria-label="Actualizar" onClick={onRefresh}>↻</button></div></header>;
 }
@@ -254,7 +262,7 @@ function Operations({ data, mutate, show }: { data: Bootstrap; mutate: (path: st
     </section>
     <section className={`safety-banner ${data.settings.globalKillSwitch ? "safe" : "live"}`}>
       <div className="safety-icon">{data.settings.globalKillSwitch ? "■" : "●"}</div>
-      <div><strong>{data.settings.globalKillSwitch ? "Envíos bloqueados" : "Envíos habilitados"}</strong><p>{data.settings.globalKillSwitch ? "Puedes observar, configurar y simular. Nada sale a WhatsApp." : data.settings.outboxMode === "preview" ? "Solo salen mensajes aprobados manualmente y a números autorizados." : "El closed loop puede enviar automáticamente a la allowlist."}</p></div>
+      <div><strong>{data.settings.globalKillSwitch ? "Envíos bloqueados" : "Envíos habilitados"}</strong><p>{data.settings.globalKillSwitch ? "Puedes observar, configurar y simular. Nada sale a WhatsApp." : data.settings.outboxMode === "preview" ? "Solo salen mensajes aprobados manualmente." : data.settings.contactPolicy === "all_inbound" ? "El closed loop responde automáticamente a cualquier persona que escriba primero." : "El closed loop responde automáticamente a la allowlist de QA."}</p></div>
       <button className={data.settings.globalKillSwitch ? "button primary" : "button danger"} onClick={() => void mutate("/api/settings", jsonOptions("PATCH", { globalKillSwitch: !data.settings.globalKillSwitch }), data.settings.globalKillSwitch ? "Kill switch desactivado" : "Envíos bloqueados")}>{data.settings.globalKillSwitch ? "Habilitar controles de envío" : "Bloquear todo ahora"}</button>
     </section>
 
@@ -283,15 +291,15 @@ function Operations({ data, mutate, show }: { data: Bootstrap; mutate: (path: st
       <section className="panel"><PanelTitle kicker="Modo de trabajo" title="Guardas operativas" />
         <div className="guard-list">
           <Guard title="Shadow mode" description="Guarda inbound, sin generar respuestas." active={data.settings.operatingMode === "shadow"} onClick={() => void mutate("/api/settings", jsonOptions("PATCH", { operatingMode: "shadow" }))} />
-          <Guard title="Closed loop" description="Ejecuta el flujo solo para allowlist." active={data.settings.operatingMode === "closed_loop"} onClick={() => void mutate("/api/settings", jsonOptions("PATCH", { operatingMode: "closed_loop" }))} />
+          <Guard title="Closed loop" description={data.settings.contactPolicy === "all_inbound" ? "Ejecuta el flujo para cualquier conversación entrante." : "Ejecuta el flujo sólo para la allowlist de QA."} active={data.settings.operatingMode === "closed_loop"} onClick={() => void mutate("/api/settings", jsonOptions("PATCH", { operatingMode: "closed_loop" }))} />
           <Guard title="Revisión antes de enviar" description="Cada salida espera tu aprobación." active={data.settings.outboxMode === "preview"} onClick={() => void mutate("/api/settings", jsonOptions("PATCH", { outboxMode: "preview" }))} />
-          <Guard title="Automático" description="Solo para pruebas cerradas ya validadas." active={data.settings.outboxMode === "automatic"} warning onClick={() => { if (window.confirm("¿Habilitar modo automático? Sigue limitado a allowlist y kill switch.")) void mutate("/api/settings", jsonOptions("PATCH", { outboxMode: "automatic" })); }} />
+          <Guard title="Automático" description="Envía sin aprobación; conserva kill switch y límites de IA." active={data.settings.outboxMode === "automatic"} warning onClick={() => { if (window.confirm(data.settings.contactPolicy === "all_inbound" ? "¿Habilitar respuestas automáticas para cualquier número que escriba primero?" : "¿Habilitar modo automático para la allowlist de QA?")) void mutate("/api/settings", jsonOptions("PATCH", { outboxMode: "automatic" })); }} />
         </div>
       </section>
     </div>
 
     <section className="panel simulator"><PanelTitle kicker="Laboratorio" title="Simular conversación y comprobante" badge={<span className="tag">No envía nada real</span>} />
-      <div className="sim-form"><label>Número autorizado<input value={testContact} onChange={(event) => setTestContact(event.target.value)} placeholder={enabledQa ? "Usa el número ya autorizado" : "525512345678"} /></label><label className="grow">Mensaje entrante<input value={testMessage} onChange={(event) => setTestMessage(event.target.value)} /></label><button className="button primary" onClick={async () => { const contact = testContact.replace(/\D/g, ""); if (!contact) return show("Escribe el mismo número que agregaste a allowlist"); await mutate("/api/test/inbound", jsonOptions("POST", { contactRef: contact, body: testMessage, type: "text" }), "Mensaje simulado recibido"); }}>Inyectar mensaje</button></div>
+      <div className="sim-form"><label>Número de prueba<input value={testContact} onChange={(event) => setTestContact(event.target.value)} placeholder={data.settings.contactPolicy === "allowlist" && enabledQa ? "Usa el número ya autorizado" : "525512345678"} /></label><label className="grow">Mensaje entrante<input value={testMessage} onChange={(event) => setTestMessage(event.target.value)} /></label><button className="button primary" onClick={async () => { const contact = testContact.replace(/\D/g, ""); if (!contact) return show("Escribe un número con código de país"); await mutate("/api/test/inbound", jsonOptions("POST", { contactRef: contact, body: testMessage, type: "text" }), "Mensaje simulado recibido"); }}>Inyectar mensaje</button></div>
       <div className="receipt-lab"><div><strong>Probar analizador de comprobantes</strong><small>Disponible cuando la conversación ya espera el comprobante.</small></div><label className="button ghost file-button">{receiptFile ? receiptFile.name : "Elegir imagen o PDF"}<input type="file" accept="image/jpeg,image/png,image/webp,application/pdf" onChange={(event) => setReceiptFile(event.target.files?.[0] ?? null)} /></label><button className="button secondary" disabled={!receiptFile || !testContact.trim()} onClick={async () => { if (!receiptFile) return; const contact = testContact.replace(/\D/g, ""); try { const response = await fetch(`${API}/api/test/receipt`, { method: "POST", headers: { "content-type": receiptFile.type || "image/jpeg", "x-filename": receiptFile.name, "x-contact-ref": contact }, body: receiptFile }); const payload = await response.json().catch(() => ({})); if (!response.ok) throw new Error(payload.error ?? "No se pudo analizar"); show("Comprobante enviado al analizador"); setReceiptFile(null); await mutate("/api/bootstrap", undefined); } catch (error) { show(error instanceof Error ? error.message : "No se pudo analizar"); } }}>Analizar con IA</button></div>
     </section>
   </div>;
@@ -371,10 +379,10 @@ function SettingsPanel({ data, mutate }: { data: Bootstrap; mutate: (path: strin
   const [phone, setPhone] = useState("");
   const [label, setLabel] = useState("Mi teléfono QA");
   const [sessionId, setSessionId] = useState(data.settings.sessionId);
-  return <div className="settings-grid"><section className="panel"><PanelTitle kicker="Acceso" title="Contactos autorizados" badge={<span className="tag">Obligatoria</span>} /><p className="panel-copy">El sistema ignora silenciosamente cualquier número que no aparezca aquí.</p><div className="allow-form"><input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Etiqueta" /><input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="525512345678" inputMode="tel" /><button className="button primary" onClick={async () => { await mutate("/api/allowlist", jsonOptions("POST", { label, contactRef: phone }), "Número agregado"); setPhone(""); }}>Agregar</button></div><div className="allow-list">{data.allowlist.map((item) => <div key={item.id}><span className={`mini-status ${item.enabled ? "on" : "off"}`} /><div><strong>{item.label}</strong><small>{item.contactMasked}</small></div><button className="tiny-button" onClick={() => void mutate(`/api/allowlist/${item.id}`, jsonOptions("PATCH", { enabled: !item.enabled }))}>{item.enabled ? "Pausar" : "Activar"}</button><button className="tiny-button danger-text" onClick={() => { if (window.confirm("¿Eliminar este número autorizado?")) void mutate(`/api/allowlist/${item.id}`, { method: "DELETE" }); }}>×</button></div>)}{data.allowlist.length === 0 && <p className="muted">Agrega tu número personal con código de país.</p>}</div></section>
+  return <div className="settings-grid"><section className="panel"><PanelTitle kicker="Cobertura" title="Quién puede activar el flujo" badge={<span className={`tag ${data.settings.contactPolicy === "all_inbound" ? "tag-ready" : ""}`}>{data.settings.contactPolicy === "all_inbound" ? "Público" : "QA"}</span>} /><p className="panel-copy">El modo público responde a cualquier número que escriba primero; nunca inicia conversaciones en frío.</p><div className="guard-list compact"><Guard title="Cualquier inbound" description="Acepta chats individuales entrantes de cualquier número." active={data.settings.contactPolicy === "all_inbound"} onClick={() => void mutate("/api/settings", jsonOptions("PATCH", { contactPolicy: "all_inbound" }), "Cobertura pública activada")} /><Guard title="Sólo allowlist" description="Úsalo para QA cerrado antes de abrir el número." active={data.settings.contactPolicy === "allowlist"} onClick={() => void mutate("/api/settings", jsonOptions("PATCH", { contactPolicy: "allowlist" }), "Cobertura limitada a QA")} /></div><div className="allow-form"><input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Etiqueta QA" /><input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="525512345678" inputMode="tel" /><button className="button secondary" onClick={async () => { await mutate("/api/allowlist", jsonOptions("POST", { label, contactRef: phone }), "Número QA agregado"); setPhone(""); }}>Agregar QA</button></div><div className="allow-list">{data.allowlist.map((item) => <div key={item.id}><span className={`mini-status ${item.enabled ? "on" : "off"}`} /><div><strong>{item.label}</strong><small>{item.contactMasked}</small></div><button className="tiny-button" onClick={() => void mutate(`/api/allowlist/${item.id}`, jsonOptions("PATCH", { enabled: !item.enabled }))}>{item.enabled ? "Pausar" : "Activar"}</button><button className="tiny-button danger-text" onClick={() => { if (window.confirm("¿Eliminar este número de QA?")) void mutate(`/api/allowlist/${item.id}`, { method: "DELETE" }); }}>×</button></div>)}{data.allowlist.length === 0 && <p className="muted">La lista es opcional en modo público.</p>}</div></section>
     <section className="panel"><PanelTitle kicker="Sesión" title="Identidad del dispositivo" /><Field label="Session ID"><div className="inline-field"><input value={sessionId} onChange={(e) => setSessionId(e.target.value.replace(/\s+/g, "-"))} /><button className="button secondary" onClick={() => void mutate("/api/settings", jsonOptions("PATCH", { sessionId }), "Session ID guardado")}>Guardar</button></div></Field><div className="notice"><strong>Usa un número dedicado.</strong><p>OpenWA es no oficial. La sesión vive en el volumen privado y el QR sólo debe mostrarse detrás del acceso protegido.</p></div></section>
-    <section className="panel full ai-runtime"><PanelTitle kicker="Inteligencia" title="OpenAI" badge={<span className={`tag ${data.ai.configured ? "tag-ready" : ""}`}>{data.ai.configured ? "Conectado" : "Falta secreto"}</span>} /><div className="runtime-grid"><div><span>Vendedor</span><strong>{data.ai.sellerModel}</strong><small>Respuestas estructuradas y limitadas por cada flujo.</small></div><div><span>Comprobantes</span><strong>{data.ai.receiptModel}</strong><small>Visión + extracción; sin conciliación financiera automática.</small></div><div><span>API key</span><strong>{data.ai.keyHint ?? "No configurada"}</strong><small>Se lee exclusivamente del secreto OPENAI_API_KEY.</small></div></div></section>
-    <section className="panel full"><PanelTitle kicker="Límites" title="Matriz de seguridad" /><div className="security-table"><div><span>Acceso</span><strong>HTTPS + contraseña</strong><small>Panel protegido en el servidor.</small></div><div><span>Contactos</span><strong>Allowlist estricta</strong><small>Todo lo demás se ignora.</small></div><div><span>Salida</span><strong>{data.settings.outboxMode === "preview" ? "Aprobación manual" : "Automática limitada"}</strong><small>Kill switch siempre disponible.</small></div><div><span>Datos</span><strong>SQLite cifrado</strong><small>Volumen persistente y respaldable.</small></div></div></section>
+    <section className="panel full ai-runtime"><PanelTitle kicker="Inteligencia" title="OpenAI · modo ahorro" badge={<span className={`tag ${data.ai.configured ? "tag-ready" : ""}`}>{data.ai.configured ? "Conectado" : "Falta secreto"}</span>} /><div className="runtime-grid"><div><span>Vendedor</span><strong>{data.ai.sellerModel}</strong><small>Sólo entra cuando las reglas deterministas detectan una pregunta.</small></div><div><span>Comprobantes</span><strong>{data.ai.receiptModel}</strong><small>Visión en detalle bajo; casos dudosos pasan a humano sin segunda llamada.</small></div><div><span>Tope vendedor</span><strong>8 llamadas / contacto / hora</strong><small>Configurable por secreto para contener abuso y costo.</small></div><div><span>API key</span><strong>{data.ai.keyHint ?? "No configurada"}</strong><small>Se lee exclusivamente del secreto OPENAI_API_KEY.</small></div></div></section>
+    <section className="panel full"><PanelTitle kicker="Límites" title="Matriz de seguridad" /><div className="security-table"><div><span>Acceso</span><strong>HTTPS + contraseña</strong><small>Panel protegido en el servidor.</small></div><div><span>Contactos</span><strong>{data.settings.contactPolicy === "all_inbound" ? "Todo inbound individual" : "Allowlist estricta"}</strong><small>Nunca inicia conversaciones en frío ni procesa grupos.</small></div><div><span>Salida</span><strong>{data.settings.outboxMode === "preview" ? "Aprobación manual" : "Automática limitada"}</strong><small>Kill switch siempre disponible.</small></div><div><span>Datos</span><strong>SQLite cifrado</strong><small>Volumen persistente y respaldable.</small></div></div></section>
   </div>;
 }
 
@@ -405,12 +413,12 @@ function normalizeFlowDefinition(value: FlowDefinition): FlowDefinition {
     ...value,
     ai: {
       sellerEnabled: value.ai?.sellerEnabled ?? true,
-      sellerModel: value.ai?.sellerModel ?? "gpt-5.6-terra",
+      sellerModel: value.ai?.sellerModel ?? "gpt-5-nano",
       sellerInstructions: value.ai?.sellerInstructions ?? "Responde como una asesora cálida, clara y honesta.",
       knowledgeBase: value.ai?.knowledgeBase ?? `Producto: ${value.product}.`,
       maxReplyCharacters: value.ai?.maxReplyCharacters ?? 520,
       receiptEnabled: value.ai?.receiptEnabled ?? true,
-      receiptModel: value.ai?.receiptModel ?? "gpt-5.6-terra",
+      receiptModel: value.ai?.receiptModel ?? "gpt-5-nano",
     },
   };
 }

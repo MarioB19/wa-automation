@@ -6,7 +6,7 @@ vendedor con IA, análisis de comprobantes y control humano.
 ## Capacidades
 
 - Sesión WhatsApp Business mediante OpenWA y QR.
-- Shadow mode, closed loop, allowlist y kill switch.
+- Shadow mode, closed loop, cobertura pública/allowlist y kill switch.
 - Inbox, timeline, handoff humano y respuestas manuales.
 - Outbox con vista previa, aprobación, cancelación e idempotencia.
 - Constructor reusable de activadores, mensajes, tiempos y archivos.
@@ -77,13 +77,22 @@ En **Flujos → Inteligencia** puedes:
 - activar el analizador multimodal;
 - elegir su modelo y umbral de confianza.
 
-Los modelos predeterminados son `gpt-5.6-terra`, configurables también mediante
-`OPENAI_SELLER_MODEL` y `OPENAI_RECEIPT_MODEL`.
+Los modelos predeterminados son `gpt-5-nano`, configurables también mediante
+`OPENAI_SELLER_MODEL` y `OPENAI_RECEIPT_MODEL`. El sistema evita IA para reglas
+obvias, usa visión en detalle bajo y limita a 8 llamadas del vendedor por
+contacto/hora. Un caso incierto pasa a revisión humana sin una segunda llamada.
+
+## Cobertura de contactos
+
+`CONTACT_POLICY=all_inbound` permite responder a cualquier chat individual que
+escriba primero al número. No habilita mensajes en frío, grupos ni campañas
+salientes. `CONTACT_POLICY=allowlist` conserva el modo de QA cerrado. En ambos
+casos siguen aplicando Shadow mode, Preview, kill switch, opt-out e idempotencia.
 
 ## Prueba con teléfono
 
 1. Usa un número secundario en WhatsApp Business para el bot.
-2. Agrega tu número personal a **Contactos autorizados**.
+2. Usa **Cualquier inbound** o agrega tu número personal a la allowlist de QA.
 3. Mantén Shadow mode y kill switch encendido.
 4. Presiona **Mostrar QR** y vincula el dispositivo.
 5. Envía un mensaje desde tu teléfono y confirma que aparece sin respuesta.
@@ -113,6 +122,6 @@ docker compose config
 ## Riesgo de OpenWA
 
 OpenWA es un transporte no oficial y arrastra dependencias antiguas con alertas
-de seguridad. Mantén un número dedicado, allowlist, kill switch, acceso privado
+de seguridad. Mantén un número dedicado, kill switch, acceso privado
 y copias del volumen. Para producción autorizada a mayor escala, sustituye el
 adaptador por WhatsApp Cloud API sin cambiar el motor de flujos.

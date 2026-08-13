@@ -15,6 +15,8 @@ test("ships the operator console instead of starter UI", async () => {
   assert.match(consoleSource, /Bandeja de salida/);
   assert.match(consoleSource, /Constructor de flujos/);
   assert.match(consoleSource, /Vendedor conversacional/);
+  assert.match(consoleSource, /Cualquier inbound/);
+  assert.match(consoleSource, /gpt-5-nano/);
   assert.doesNotMatch(consoleSource, /POC · M2 \+ M3/);
   assert.doesNotMatch(page, /SkeletonPreview/);
 });

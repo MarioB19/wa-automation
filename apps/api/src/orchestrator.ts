@@ -25,7 +25,7 @@ export class Orchestrator {
     readonly ai: AiProvider = new OpenAIService(),
   ) {
     session.onInbound((input) => this.handleInbound(input));
-    session.setContactAuthorizer((contactRef) => this.store.isAllowlisted(contactRef));
+    session.setContactAuthorizer((contactRef) => this.store.isContactAllowed(contactRef));
   }
 
   start(): void {
@@ -40,7 +40,7 @@ export class Orchestrator {
   }
 
   async handleInbound(envelope: InboundEnvelope): Promise<void> {
-    if (!this.store.isAllowlisted(envelope.contactRef)) {
+    if (!this.store.isContactAllowed(envelope.contactRef)) {
       this.store.event("message.ignored_not_allowlisted", {
         contactMasked: this.store.privacy.mask(envelope.contactRef),
         providerMessageId: envelope.providerMessageId,
@@ -291,6 +291,20 @@ export class Orchestrator {
     const deterministic = classifyText(body, conversation.domain.state);
     if (deterministic.intent !== "product_question" || !conversation.flowId) {
       return deterministic;
+    }
+    const hourlyLimit = Math.max(
+      1,
+      Math.min(50, Number(process.env.AI_MAX_SELLER_CALLS_PER_CONTACT_HOUR ?? 8) || 8),
+    );
+    if (
+      this.store.countRecentEvents(
+        conversation.id,
+        "seller.ai_response",
+        Date.now() - 60 * 60 * 1_000,
+      ) >= hourlyLimit
+    ) {
+      this.store.event("seller.ai_rate_limited", { hourlyLimit }, conversation.id);
+      return fallbackSellerReply(conversation.domain.state);
     }
     const flow = this.store.getFlow(conversation.flowId, "active")?.definition;
     if (!flow) return fallbackSellerReply(conversation.domain.state);

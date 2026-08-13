@@ -68,8 +68,8 @@ export class OpenAIService implements AiProvider {
     return {
       provider: "openai",
       configured: this.client !== null,
-      sellerModel: process.env.OPENAI_SELLER_MODEL ?? "gpt-5.6-terra",
-      receiptModel: process.env.OPENAI_RECEIPT_MODEL ?? "gpt-5.6-terra",
+      sellerModel: process.env.OPENAI_SELLER_MODEL ?? "gpt-5-nano",
+      receiptModel: process.env.OPENAI_RECEIPT_MODEL ?? "gpt-5-nano",
       keyHint: this.client ? "•••• configurada" : null,
     };
   }
@@ -85,6 +85,8 @@ export class OpenAIService implements AiProvider {
     const response = await client.responses.parse({
       model: safeModel(ai.sellerModel, process.env.OPENAI_SELLER_MODEL),
       store: false,
+      reasoning: { effort: "minimal" },
+      max_output_tokens: 500,
       input: [
         {
           role: "system",
@@ -126,11 +128,13 @@ export class OpenAIService implements AiProvider {
     const dataUrl = `data:${mimeType};base64,${bytes.toString("base64")}`;
     const media = mimeType === "application/pdf"
       ? { type: "input_file", filename: basename(input.path), file_data: dataUrl }
-      : { type: "input_image", image_url: dataUrl, detail: "high" };
+      : { type: "input_image", image_url: dataUrl, detail: "low" };
 
     const response = await client.responses.parse({
       model: safeModel(ai.receiptModel, process.env.OPENAI_RECEIPT_MODEL),
       store: false,
+      reasoning: { effort: "minimal" },
+      max_output_tokens: 700,
       input: [
         {
           role: "system",
@@ -165,14 +169,14 @@ export class OpenAIService implements AiProvider {
 export function flowAi(flow: FlowDefinition): NonNullable<FlowDefinition["ai"]> {
   return {
     sellerEnabled: flow.ai?.sellerEnabled ?? true,
-    sellerModel: flow.ai?.sellerModel ?? process.env.OPENAI_SELLER_MODEL ?? "gpt-5.6-terra",
+    sellerModel: flow.ai?.sellerModel ?? process.env.OPENAI_SELLER_MODEL ?? "gpt-5-nano",
     sellerInstructions:
       flow.ai?.sellerInstructions ??
       "Responde como una asesora comercial cálida, precisa y honesta.",
     knowledgeBase: flow.ai?.knowledgeBase ?? `Producto: ${flow.product}.`,
     maxReplyCharacters: clamp(flow.ai?.maxReplyCharacters ?? 520, 120, 1_000),
     receiptEnabled: flow.ai?.receiptEnabled ?? true,
-    receiptModel: flow.ai?.receiptModel ?? process.env.OPENAI_RECEIPT_MODEL ?? "gpt-5.6-terra",
+    receiptModel: flow.ai?.receiptModel ?? process.env.OPENAI_RECEIPT_MODEL ?? "gpt-5-nano",
   };
 }
 
@@ -199,7 +203,7 @@ Reglas obligatorias:
 function formatHistory(messages: ConversationMessage[]): string {
   if (messages.length === 0) return "Sin historial previo.";
   return messages
-    .slice(-10)
+    .slice(-6)
     .map((message) => `${message.direction === "inbound" ? "Cliente" : "Asesora"}: ${message.body}`)
     .join("\n");
 }
@@ -208,7 +212,7 @@ function safeModel(value: string, fallback?: string): string {
   const candidate = value.trim();
   return /^[a-z0-9][a-z0-9._-]{2,80}$/i.test(candidate)
     ? candidate
-    : fallback ?? "gpt-5.6-terra";
+    : fallback ?? "gpt-5-nano";
 }
 
 function safeReceiptMime(value: string, path: string): string {

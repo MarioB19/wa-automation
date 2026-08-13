@@ -17,6 +17,8 @@ hosting mantiene Chromium, OpenWA, scheduler y SQLite funcionando continuamente.
 
 1. Copia `.env.production.example` como `.env.production`.
 2. Configura `APP_DOMAIN`, datos bancarios y la clave de OpenAI.
+   Mantén `CONTACT_POLICY=all_inbound` para atención pública o usa `allowlist`
+   durante el QA. El modelo económico predeterminado es `gpt-5-nano`.
 3. Genera el hash de acceso:
 
    ```bash

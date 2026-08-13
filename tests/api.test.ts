@@ -104,6 +104,30 @@ describe("M2/M3 persistence and safety", () => {
     store.close();
   });
 
+  it("accepts any individual inbound when public contact policy is active", async () => {
+    const { store } = testStore();
+    const session = new SessionManager();
+    session.useSimulator();
+    const orchestrator = new Orchestrator(store, session, () => undefined);
+    store.updateSettings({
+      operatingMode: "closed_loop",
+      contactPolicy: "all_inbound",
+      globalKillSwitch: true,
+    });
+
+    await orchestrator.handleInbound({
+      providerMessageId: "public-1",
+      contactRef: "5215551888888",
+      body: "Quiero información de costura",
+      type: "text",
+      at: 3_500,
+    });
+
+    expect(store.listConversations()).toHaveLength(1);
+    expect(store.listOutbox("draft")).toHaveLength(1);
+    store.close();
+  });
+
   it("uses the seller LLM for questions without letting it skip the current gate", async () => {
     const { store } = testStore();
     const session = new SessionManager();

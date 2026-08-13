@@ -254,8 +254,8 @@ const server = createServer(async (request, response) => {
         return json(response, 409, { error: "Activa el simulador antes de probar comprobantes" });
       }
       const contactRef = String(request.headers["x-contact-ref"] ?? "").replace(/\D/g, "");
-      if (!store.isAllowlisted(contactRef)) {
-        return json(response, 403, { error: "El número no está en allowlist" });
+      if (!store.isContactAllowed(contactRef)) {
+        return json(response, 403, { error: "El número no está autorizado por la política activa" });
       }
       const filename = safeFilename(String(request.headers["x-filename"] ?? "receipt.jpg"));
       const mimeType = String(request.headers["content-type"] ?? "image/jpeg").split(";")[0]!;

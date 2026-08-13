@@ -2,6 +2,7 @@ import type { Conversation } from "../../../packages/domain/src/index.js";
 
 export type OperatingMode = "shadow" | "closed_loop";
 export type OutboxMode = "preview" | "automatic";
+export type ContactPolicy = "allowlist" | "all_inbound";
 export type SessionStatus =
   | "disabled"
   | "idle"
@@ -73,6 +74,7 @@ export interface FlowDefinition {
 export interface AppSettings {
   operatingMode: OperatingMode;
   outboxMode: OutboxMode;
+  contactPolicy: ContactPolicy;
   globalKillSwitch: boolean;
   sessionId: string;
 }
