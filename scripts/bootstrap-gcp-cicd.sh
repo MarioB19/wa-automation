@@ -86,7 +86,7 @@ done
 [[ "$instance" =~ ^[a-z]([-a-z0-9]*[a-z0-9])?$ ]] || fail "invalid or missing --instance"
 [[ "$github_repository" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "invalid GitHub repository"
 
-for required_command in gcloud; do
+for required_command in gcloud python3; do
   command -v "$required_command" >/dev/null || fail "$required_command is required"
 done
 if [[ "$configure_github" == true ]]; then
@@ -220,9 +220,14 @@ fi
 previous_oslogin_value="$(gcloud compute instances describe "$instance" \
   --project "$project_id" \
   --zone "$zone" \
-  --flatten='metadata.items[]' \
-  --filter='metadata.items.key=enable-oslogin' \
-  --format='value(metadata.items.value)')"
+  --format=json | python3 -c '
+import json
+import sys
+
+instance = json.load(sys.stdin)
+items = instance.get("metadata", {}).get("items", [])
+print(next((item.get("value", "") for item in items if item.get("key") == "enable-oslogin"), ""))
+')"
 gcloud compute instances add-metadata "$instance" \
   --project "$project_id" \
   --zone "$zone" \
