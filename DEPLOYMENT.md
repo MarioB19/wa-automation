@@ -20,12 +20,20 @@ hosting mantiene Chromium, OpenWA, scheduler y SQLite funcionando continuamente.
    ```bash
    install -m 600 .env.production.example .env.production
    ```
-2. Configura `APP_DOMAIN` y `OPENAI_API_KEY` en `.env.production`. Los datos
-   bancarios no van en el archivo de entorno: se definen por flujo desde el
-   dashboard. Mantén `CONTACT_POLICY=all_inbound` para atención pública o usa
-   `allowlist` durante el QA. El modelo económico predeterminado es
-   `gpt-5-nano`.
-3. Genera el hash de acceso:
+2. Configura `APP_DOMAIN` en `.env.production`. Los datos bancarios no van en
+   el archivo de entorno: se definen por flujo desde el dashboard. Mantén
+   `CONTACT_POLICY=all_inbound` para atención pública o usa `allowlist` durante
+   el QA. El modelo económico predeterminado es `gpt-5-nano`.
+3. Configura la contraseña del panel y la clave OpenAI sin exponerlas en el
+   historial de la terminal:
+
+   ```bash
+   python3 scripts/configure-production-secrets.py
+   ```
+
+   El asistente oculta ambos valores, genera el hash de Caddy y conserva
+   permisos `0600` en `.env.production`. Como alternativa manual, genera el
+   hash de acceso con:
 
    ```bash
    docker run --rm caddy:2-alpine caddy hash-password --plaintext 'TU_PASSWORD'
