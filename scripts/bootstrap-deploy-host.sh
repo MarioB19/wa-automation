@@ -91,15 +91,16 @@ done
 if [[ -n "$existing_container" ]]; then
   [[ -n "$current_project_dir" && -d "$current_project_dir/.git" ]] || fail "could not find the Git repository for the running app; pass --current-project-dir"
   [[ -f "$current_project_dir/compose.yaml" ]] || fail "the current project has no compose.yaml"
-  git -C "$current_project_dir" diff --quiet || fail "the current production repository has unstaged tracked changes"
-  git -C "$current_project_dir" diff --cached --quiet || fail "the current production repository has staged changes"
-  current_sha="$(git -C "$current_project_dir" rev-parse HEAD)"
+  production_git=(git -c "safe.directory=$current_project_dir" -C "$current_project_dir")
+  "${production_git[@]}" diff --quiet || fail "the current production repository has unstaged tracked changes"
+  "${production_git[@]}" diff --cached --quiet || fail "the current production repository has staged changes"
+  current_sha="$("${production_git[@]}" rev-parse HEAD)"
   [[ "$current_sha" =~ ^[0-9a-f]{40}$ ]] || fail "could not resolve the current production SHA"
 
   seeded_release="$DEPLOY_ROOT/releases/$current_sha"
   if [[ ! -d "$seeded_release" ]]; then
     seed_stage="$(mktemp -d "$DEPLOY_ROOT/releases/.stage-$current_sha-XXXXXX")"
-    git -C "$current_project_dir" archive "$current_sha" | tar -x -C "$seed_stage"
+    "${production_git[@]}" archive "$current_sha" | tar -x -C "$seed_stage"
     printf '%s\n' "$current_sha" >"$seed_stage/.release-sha"
     chmod -R go-w "$seed_stage"
     mv "$seed_stage" "$seeded_release"
