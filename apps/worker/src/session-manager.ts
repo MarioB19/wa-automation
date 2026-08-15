@@ -18,6 +18,9 @@ type OpenWaModuleLoader = () => Promise<any>;
 
 const loadOpenWaModule: OpenWaModuleLoader = () => import("@open-wa/wa-automate");
 
+export const DEFAULT_OPENWA_CUSTOM_USER_AGENT =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
+
 export interface SessionSnapshot {
   provider: "openwa" | "simulator";
   status: SessionStatus;
@@ -360,6 +363,7 @@ export function openWaCreateOptions(
   sessionDataPath: string,
   environment: NodeJS.ProcessEnv = process.env,
 ): Record<string, unknown> {
+  assertNoNativeOpenWaEnvironmentOverrides(environment);
   const executablePath =
     environment.OPENWA_EXECUTABLE_PATH ||
     environment.PUPPETEER_EXECUTABLE_PATH ||
@@ -370,6 +374,10 @@ export function openWaCreateOptions(
     multiDevice: true,
     headless: environment.OPENWA_HEADLESS !== "false",
     useChrome: environment.OPENWA_USE_CHROME !== "false",
+    // OpenWA 4.76.0 only forwards customUserAgent to Puppeteer in this branch.
+    // Paths are explicit below, so enabling it does not opt into Docker defaults.
+    inDocker: true,
+    customUserAgent: resolveOpenWaCustomUserAgent(environment.OPENWA_CUSTOM_USER_AGENT),
     ...(executablePath ? { executablePath } : {}),
     authTimeout: 0,
     qrTimeout: 0,
@@ -377,6 +385,24 @@ export function openWaCreateOptions(
     logConsole: false,
     popup: false,
   };
+}
+
+function resolveOpenWaCustomUserAgent(configuredUserAgent: string | undefined): string {
+  const userAgent = configuredUserAgent?.trim() || DEFAULT_OPENWA_CUSTOM_USER_AGENT;
+  if (userAgent.length > 512 || /[\u0000-\u001f\u007f]/u.test(userAgent)) {
+    throw new Error("OPENWA_CUSTOM_USER_AGENT must be a single line of at most 512 characters");
+  }
+  return userAgent;
+}
+
+function assertNoNativeOpenWaEnvironmentOverrides(environment: NodeJS.ProcessEnv): void {
+  const nativeOverrides = Object.keys(environment)
+    .filter((key) => key.startsWith("WA_") && Boolean(environment[key]))
+    .sort();
+  if (nativeOverrides.length === 0) return;
+  throw new Error(
+    `Unsupported native OpenWA environment variables: ${nativeOverrides.join(", ")}. Use the OPENWA_* variables documented by Vibe Conversa`,
+  );
 }
 
 async function killClient(client: WaClient): Promise<void> {

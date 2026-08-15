@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { sessionConnectHttpResult } from "../apps/api/src/session-connect-response.js";
 import {
+  DEFAULT_OPENWA_CUSTOM_USER_AGENT,
   openWaCreateOptions,
   SessionManager,
 } from "../apps/worker/src/session-manager.js";
@@ -18,7 +19,7 @@ afterEach(() => {
 });
 
 describe("OpenWA production startup", () => {
-  it("passes the configured Chromium binary explicitly to bypass node-persist discovery", () => {
+  it("passes the Chromium binary and a current user agent through OpenWA's Docker branch", () => {
     const options = openWaCreateOptions("vibe-wa-qa", "/app/data/sessions", {
       OPENWA_HEADLESS: "true",
       OPENWA_USE_CHROME: "true",
@@ -28,6 +29,36 @@ describe("OpenWA production startup", () => {
     expect(options.executablePath).toBe("/usr/bin/chromium");
     expect(options.sessionDataPath).toBe("/app/data/sessions");
     expect(options.useChrome).toBe(true);
+    expect(options.inDocker).toBe(true);
+    expect(options.customUserAgent).toBe(DEFAULT_OPENWA_CUSTOM_USER_AGENT);
+    expect(options.customUserAgent).toContain("Chrome/151.0.0.0");
+    expect(options.customUserAgent).not.toContain("WhatsApp/");
+  });
+
+  it("accepts a trimmed OPENWA_CUSTOM_USER_AGENT override", () => {
+    const customUserAgent =
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
+    const options = openWaCreateOptions("vibe-wa-qa", "/app/data/sessions", {
+      OPENWA_CUSTOM_USER_AGENT: `  ${customUserAgent}  `,
+    });
+
+    expect(options.customUserAgent).toBe(customUserAgent);
+  });
+
+  it("rejects control characters in the custom user agent", () => {
+    expect(() =>
+      openWaCreateOptions("vibe-wa-qa", "/app/data/sessions", {
+        OPENWA_CUSTOM_USER_AGENT: "Mozilla/5.0\nInjected: value",
+      }),
+    ).toThrow(/single line/);
+  });
+
+  it("rejects native WA_* variables before OpenWA can override typed options", () => {
+    expect(() =>
+      openWaCreateOptions("vibe-wa-qa", "/app/data/sessions", {
+        WA_HEADLESS: "false",
+      }),
+    ).toThrow(/WA_HEADLESS/);
   });
 
   it("returns a failed session as an HTTP error instead of reporting connection started", async () => {

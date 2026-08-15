@@ -23,7 +23,9 @@ hosting mantiene Chromium, OpenWA, scheduler y SQLite funcionando continuamente.
 2. Configura `APP_DOMAIN` en `.env.production`. Los datos bancarios no van en
    el archivo de entorno: se definen por flujo desde el dashboard. Mantén
    `CONTACT_POLICY=all_inbound` para atención pública o usa `allowlist` durante
-   el QA. El modelo económico predeterminado es `gpt-5-nano`.
+   el QA. El modelo económico predeterminado es `gpt-5-nano`. Conserva
+   `OPENWA_CUSTOM_USER_AGENT` alineado con la versión mayor de Chromium de la
+   imagen (actualmente Chrome/151) y no agregues variables nativas `WA_*`.
 3. Configura la contraseña del panel y la clave OpenAI sin exponerlas en el
    historial de la terminal:
 

@@ -148,6 +148,18 @@ de seguridad. Mantén un número dedicado, kill switch, acceso privado
 y copias del volumen. Para producción autorizada a mayor escala, sustituye el
 adaptador por WhatsApp Cloud API sin cambiar el motor de flujos.
 
+La versión fijada `@open-wa/wa-automate@4.76.0` sólo aplica
+`customUserAgent` dentro de su rama `inDocker`. El adaptador activa esa rama y
+usa por defecto un UA de escritorio Chrome/151, alineado con Chromium 151 de la
+imagen. Si cambia la versión mayor del navegador, define un UA actual de una
+sola línea en `OPENWA_CUSTOM_USER_AGENT` y repite la prueba QR/E2E.
+
+No definas variables nativas `WA_*`: al activar `inDocker`, OpenWA las mezcla
+después de las opciones de la aplicación y su conversión de booleanos interpreta
+incluso `"false"` como verdadero. Vibe Conversa las rechaza antes de abrir el
+navegador; usa únicamente las variables `OPENWA_*` documentadas aquí. No se
+parchea `node_modules`, por lo que este workaround queda aislado en el adaptador.
+
 `DATA_RETENTION_DAYS` purga únicamente los archivos y registros de comprobantes;
 la retención de mensajes, eventos, contactos y outbox debe definirse antes de
 tráfico público.
