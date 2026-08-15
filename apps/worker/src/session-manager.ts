@@ -5,8 +5,9 @@ import { resolve } from "node:path";
 import type { InboundEnvelope, SessionStatus } from "../../api/src/types.js";
 
 interface WaClient {
-  onMessage(handler: (message: any) => Promise<void> | void): void;
-  onStateChanged?(handler: (state: string) => Promise<void> | void): void;
+  onMessage(handler: (message: any) => Promise<void> | void): unknown | Promise<unknown>;
+  onStateChanged?(handler: (state: string) => Promise<void> | void): unknown | Promise<unknown>;
+  isConnected?(): Promise<boolean>;
   sendText(to: string, body: string): Promise<unknown>;
   sendFile?(to: string, path: string, filename: string, caption?: string): Promise<unknown>;
   decryptMedia?(message: unknown): Promise<string>;
@@ -115,6 +116,7 @@ export class SessionManager extends EventEmitter {
 
   private async openSessionInternal(sessionId: string): Promise<SessionSnapshot> {
     const generation = ++this.connectionGeneration;
+    let createdClient: WaClient | null = null;
     await this.stopClient();
     this.setSnapshot({
       provider: "openwa",
@@ -158,6 +160,7 @@ export class SessionManager extends EventEmitter {
       ev?.on?.(qrEvent, qrListener);
 
       const client: WaClient = await create(openWaCreateOptions(sessionId, sessionDataPath));
+      createdClient = client;
       if (generation !== this.connectionGeneration || !this.autoReconnect) {
         await killClient(client);
         return this.getSnapshot();
@@ -165,11 +168,11 @@ export class SessionManager extends EventEmitter {
       cleanupQr();
       this.client = client;
 
-      this.client?.onMessage(async (message: any) => {
+      const inboundListener = await client.onMessage(async (message: any) => {
         if (!this.inboundHandler || message?.fromMe || message?.isGroupMsg) return;
         const type = normalizeMessageType(message?.type, message?.mimetype);
         const body = String(message?.body ?? message?.caption ?? "").trim();
-        const contactRef = String(message?.from ?? "");
+        const contactRef = resolveInboundContactRef(message);
         const media =
           (type === "image" || type === "document") &&
           this.contactAuthorizer(contactRef) &&
@@ -186,42 +189,68 @@ export class SessionManager extends EventEmitter {
           at: Number(message?.t ? message.t * 1000 : Date.now()),
         });
       });
+      if (inboundListener === false) {
+        throw new Error("OpenWA no pudo registrar el listener de mensajes entrantes");
+      }
+      if (generation !== this.connectionGeneration || !this.autoReconnect || this.client !== client) {
+        await killClient(client);
+        return this.getSnapshot();
+      }
 
-      this.client?.onStateChanged?.((state: string) => {
-        if (generation !== this.connectionGeneration || this.client !== client) return;
-        const normalized = state.toLocaleLowerCase();
-        if (["tos_block", "smb_tos_block", "proxyblock", "deprecated_version"].includes(normalized)) {
-          this.autoReconnect = false;
-          this.clearReconnectTimer();
-          this.setSnapshot({ status: "error", lastError: `OpenWA state: ${state}` });
-          void this.stopClient();
-        } else if (normalized === "unpaired") {
-          this.setSnapshot({
-            status: "disconnected",
-            qrDataUrl: null,
-            lastError: "La sesión requiere volver a escanear QR",
-          });
-          this.scheduleReconnect();
-        } else if (
-          ["unpaired_idle", "conflict", "disconnected", "unlaunched", "timeout"].includes(normalized)
-        ) {
-          this.setSnapshot({ status: "disconnected" });
-          this.scheduleReconnect();
-        } else if (normalized === "connected") {
-          this.reconnectAttempt = 0;
-          this.clearReconnectTimer();
-          this.setSnapshot({ status: "ready", qrDataUrl: null, lastReadyAt: Date.now() });
+      if (client.onStateChanged) {
+        const stateListener = await client.onStateChanged((state: string) => {
+          if (generation !== this.connectionGeneration || this.client !== client) return;
+          const normalized = state.toLocaleLowerCase();
+          if (["tos_block", "smb_tos_block", "proxyblock", "deprecated_version"].includes(normalized)) {
+            this.autoReconnect = false;
+            this.clearReconnectTimer();
+            this.setSnapshot({ status: "error", lastError: `OpenWA state: ${state}` });
+            void this.stopClient();
+          } else if (normalized === "unpaired") {
+            this.setSnapshot({
+              status: "disconnected",
+              qrDataUrl: null,
+              lastError: "La sesión requiere volver a escanear QR",
+            });
+            this.scheduleReconnect();
+          } else if (
+            ["unpaired_idle", "conflict", "disconnected", "unlaunched", "timeout"].includes(normalized)
+          ) {
+            this.setSnapshot({ status: "disconnected" });
+            this.scheduleReconnect();
+          } else if (normalized === "connected") {
+            this.reconnectAttempt = 0;
+            this.clearReconnectTimer();
+            this.setSnapshot({ status: "ready", qrDataUrl: null, lastReadyAt: Date.now() });
+          }
+        });
+        if (stateListener === false) {
+          throw new Error("OpenWA no pudo registrar el listener de estado");
         }
-      });
+      }
+      if (generation !== this.connectionGeneration || !this.autoReconnect || this.client !== client) {
+        await killClient(client);
+        return this.getSnapshot();
+      }
+      if (client.isConnected && !(await client.isConnected())) {
+        throw new Error("OpenWA creó el cliente, pero WhatsApp no está conectado");
+      }
+      if (generation !== this.connectionGeneration || !this.autoReconnect || this.client !== client) {
+        await killClient(client);
+        return this.getSnapshot();
+      }
 
       this.reconnectAttempt = 0;
       this.clearReconnectTimer();
       this.setSnapshot({ status: "ready", qrDataUrl: null, lastReadyAt: Date.now() });
     } catch (error) {
+      if (createdClient) {
+        if (this.client === createdClient) await this.stopClient();
+        else await killClient(createdClient);
+      }
       if (generation !== this.connectionGeneration || !this.autoReconnect) {
         return this.getSnapshot();
       }
-      this.client = null;
       this.setSnapshot({ status: "error", lastError: safeError(error) });
       if (isFatalRuntimeError(error)) {
         this.autoReconnect = false;
@@ -266,7 +295,9 @@ export class SessionManager extends EventEmitter {
   async sendText(contactRef: string, body: string): Promise<void> {
     this.assertReady();
     if (this.snapshot.provider === "simulator") return;
-    await this.client?.sendText(toChatId(contactRef), body);
+    const client = this.client;
+    if (!client) throw new Error("OpenWA está listo sin un cliente de envío");
+    assertOpenWaSendResult(await client.sendText(toChatId(contactRef), body), "texto");
   }
 
   async sendMedia(
@@ -278,7 +309,10 @@ export class SessionManager extends EventEmitter {
     this.assertReady();
     if (this.snapshot.provider === "simulator") return;
     if (!this.client?.sendFile) throw new Error("OpenWA sendFile unavailable");
-    await this.client.sendFile(toChatId(contactRef), path, filename, caption);
+    assertOpenWaSendResult(
+      await this.client.sendFile(toChatId(contactRef), path, filename, caption),
+      "archivo",
+    );
   }
 
   private async saveAuthorizedMedia(message: unknown): Promise<{
@@ -384,6 +418,7 @@ export function openWaCreateOptions(
     killProcessOnBrowserClose: false,
     logConsole: false,
     popup: false,
+    onError: "THROW",
   };
 }
 
@@ -413,8 +448,43 @@ async function killClient(client: WaClient): Promise<void> {
   }
 }
 
-function toChatId(contactRef: string): string {
+export function toChatId(contactRef: string): string {
   return contactRef.includes("@") ? contactRef : `${contactRef.replace(/\D/g, "")}@c.us`;
+}
+
+export function resolveInboundContactRef(message: any): string {
+  const candidates = [
+    serializedJid(message?.from),
+    serializedJid(message?.chatId),
+    serializedJid(message?.sender?.id),
+  ].filter((value): value is string => Boolean(value));
+  return (
+    candidates.find((value) => /^\d+@(c\.us|lid)$/i.test(value)) ??
+    candidates[0] ??
+    ""
+  );
+}
+
+function serializedJid(value: unknown): string | null {
+  if (typeof value === "string") return value.trim();
+  if (value && typeof value === "object" && "_serialized" in value) {
+    const serialized = (value as { _serialized?: unknown })._serialized;
+    return typeof serialized === "string" ? serialized.trim() : null;
+  }
+  return null;
+}
+
+function assertOpenWaSendResult(result: unknown, kind: string): void {
+  if (result instanceof Error) throw result;
+  if (result === false || result === null || result === undefined) {
+    throw new Error(`OpenWA rechazó el envío de ${kind}`);
+  }
+  if (
+    typeof result === "string" &&
+    /^(?:error\b|not a contact\b|not able to send\b)/i.test(result.trim())
+  ) {
+    throw new Error(result.slice(0, 500));
+  }
 }
 
 function normalizeMessageType(type: string | undefined, mimetype: string | undefined): InboundEnvelope["type"] {

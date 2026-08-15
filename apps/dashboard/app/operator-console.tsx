@@ -244,7 +244,7 @@ export function OperatorConsole() {
         <nav aria-label="Navegación principal">
           <Nav active={tab === "operations"} icon="◫" label="Operación" onClick={() => setTab("operations")} />
           <Nav active={tab === "inbox"} icon="◌" label="Conversaciones" count={data.conversations.length} onClick={() => setTab("inbox")} />
-          <Nav active={tab === "outbox"} icon="↗" label="Bandeja de salida" count={data.summary.outboxDrafts} onClick={() => setTab("outbox")} />
+          <Nav active={tab === "outbox"} icon="↗" label="Bandeja de salida" count={data.outbox.filter((item) => item.status === "draft" || item.status === "approved").length} onClick={() => setTab("outbox")} />
           <Nav active={tab === "flows"} icon="⌘" label="Flujos" count={data.flows.length} onClick={() => setTab("flows")} />
           <Nav active={tab === "settings"} icon="⚙" label="Configuración" onClick={() => setTab("settings")} />
         </nav>
@@ -308,7 +308,7 @@ function Operations({ data, mutate, show }: { data: Bootstrap; mutate: Mutate; s
     <div className="metric-grid">
       <Metric label="Conversaciones" value={data.summary.conversations} hint="Histórico local" />
       <Metric label="Esperando respuesta" value={data.summary.awaiting} hint="Dentro de G1–G3" />
-      <Metric label="Por revisar" value={data.summary.outboxDrafts} hint="Borradores de salida" accent />
+      <Metric label="Pendientes" value={data.outbox.filter((item) => item.status === "draft" || item.status === "approved").length} hint="Por aprobar o enviar" accent />
       <Metric label="Control humano" value={data.summary.humanControl} hint="Automatización pausada" />
       <Metric label="Conciliadas" value={data.summary.reconciled} hint="Verdad financiera" />
     </div>
@@ -320,7 +320,12 @@ function Operations({ data, mutate, show }: { data: Bootstrap; mutate: Mutate; s
           {data.session.lastError && <div className="inline-error">{data.session.lastError}</div>}
           <div className="button-row">
             <button className="button primary" onClick={() => { if (window.confirm("Conectar OpenWA abrirá una sesión no oficial de WhatsApp Web. ¿Continuar con un número dedicado de QA?")) void mutate("/api/session/connect", jsonOptions("POST", { confirm: true, sessionId: data.settings.sessionId }), "Conexión iniciada"); }}>Mostrar QR</button>
-            <button className="button secondary" onClick={() => void mutate("/api/session/simulator", jsonOptions("POST", {}), "Simulador activo")}>Usar simulador</button>
+            <button className="button secondary" onClick={() => {
+              const openWaActive = data.session.provider === "openwa" && data.session.status !== "idle";
+              if (!openWaActive || window.confirm("Esto desconectará WhatsApp. El laboratorio de mensajes ya funciona sin cambiar al simulador. ¿Continuar?")) {
+                void mutate("/api/session/simulator", jsonOptions("POST", {}), "Simulador activo");
+              }
+            }}>{data.session.provider === "openwa" && data.session.status !== "idle" ? "Desconectar y simular" : "Usar simulador"}</button>
             {data.session.status !== "idle" && <button className="button ghost" onClick={() => void mutate("/api/session/disconnect", jsonOptions("POST", {}), "Sesión detenida")}>Desconectar</button>}
             {data.session.provider === "openwa" && data.session.status === "ready" && <button className="button ghost danger-text" onClick={() => { if (window.confirm("Esto desvinculará el dispositivo de WhatsApp. ¿Continuar?")) void mutate("/api/session/logout", jsonOptions("POST", { confirm: true }), "Dispositivo desvinculado"); }}>Desvincular</button>}
           </div>
@@ -375,9 +380,18 @@ function Inbox({ data, selected, select, mutate }: { data: Bootstrap; selected: 
 function Outbox({ data, mutate }: { data: Bootstrap; mutate: Mutate }) {
   const [filter, setFilter] = useState("draft");
   const items = data.outbox.filter((item) => filter === "all" || item.status === filter);
+  const dispatchBlock = outboxDispatchBlock(data);
   return <div className="page-stack"><div className="filter-bar"><div className="segmented">{["draft", "approved", "sent", "failed", "all"].map((value) => <button key={value} className={filter === value ? "active" : ""} onClick={() => setFilter(value)}>{value === "draft" ? "Por revisar" : value === "approved" ? "Aprobados" : value === "sent" ? "Enviados" : value === "failed" ? "Con error" : "Todos"}</button>)}</div><p>{items.length} elementos</p></div>
-    {items.length === 0 ? <Empty title="Esta bandeja está limpia" text="Las respuestas generadas aparecerán aquí con su preview exacto." /> : <div className="outbox-grid">{items.map((item) => <article key={item.id} className="outbox-card"><div className="outbox-top"><div><span className={`kind kind-${item.kind}`}>{kindLabel(item.kind)}</span><strong>{item.displayName ?? item.contactMasked}</strong><small>{item.contactMasked} · {formatDateTime(item.scheduledAt)}</small></div><StatusPill status={item.status as any} /></div><div className="preview-box"><p>{previewPayload(item.payload)}</p>{item.payload.missing > 0 && <div className="inline-error">Faltan {item.payload.missing} archivos por configurar.</div>}</div>{item.lastError && <div className="inline-error">{item.lastError}</div>}<div className="outbox-actions">{item.status === "draft" && <><button className="button primary" disabled={item.payload.missing > 0} onClick={() => void mutate(`/api/outbox/${item.id}/approve`, jsonOptions("POST", {}), "Salida aprobada")}>Aprobar</button><button className="button ghost" onClick={() => void mutate(`/api/outbox/${item.id}/cancel`, jsonOptions("POST", {}), "Salida cancelada")}>Cancelar</button></>}<span>ID {item.id.slice(0, 8)}</span></div></article>)}</div>}
+    {items.length === 0 ? <Empty title="Esta bandeja está limpia" text="Las respuestas generadas aparecerán aquí con su preview exacto." /> : <div className="outbox-grid">{items.map((item) => <article key={item.id} className="outbox-card"><div className="outbox-top"><div><span className={`kind kind-${item.kind}`}>{kindLabel(item.kind)}</span><strong>{item.displayName ?? item.contactMasked}</strong><small>{item.contactMasked} · {formatDateTime(item.scheduledAt)}</small></div><StatusPill status={item.status as any} /></div><div className="preview-box"><p>{previewPayload(item.payload)}</p>{item.payload.missing > 0 && <div className="inline-error">Faltan {item.payload.missing} archivos por configurar.</div>}</div>{item.status === "approved" && <div className="inline-note">{dispatchBlock ?? "Aprobado · el worker está intentando enviarlo."}</div>}{item.status === "draft" && dispatchBlock && <div className="inline-note">Para enviar: {dispatchBlock}</div>}{item.lastError && <div className="inline-error">{item.lastError}</div>}<div className="outbox-actions">{item.status === "draft" && <><button className="button primary" disabled={item.payload.missing > 0 || Boolean(dispatchBlock)} onClick={async () => { if (await mutate(`/api/outbox/${item.id}/approve`, jsonOptions("POST", {}), "Envío procesado; revisa el estado")) setFilter("all"); }}>Aprobar y enviar</button><button className="button ghost" onClick={() => void mutate(`/api/outbox/${item.id}/cancel`, jsonOptions("POST", {}), "Salida cancelada")}>Cancelar</button></>}{item.status === "approved" && <button className="button ghost" onClick={() => void mutate(`/api/outbox/${item.id}/cancel`, jsonOptions("POST", {}), "Salida cancelada")}>Cancelar</button>}<span>ID {item.id.slice(0, 8)}</span></div></article>)}</div>}
   </div>;
+}
+
+function outboxDispatchBlock(data: Bootstrap): string | null {
+  if (data.settings.globalKillSwitch) return "el kill switch está encendido";
+  if (data.settings.operatingMode !== "closed_loop") return "activa Closed loop";
+  if (data.session.provider !== "openwa") return "conecta WhatsApp; el simulador no envía mensajes reales";
+  if (data.session.status !== "ready") return "la sesión de WhatsApp no está lista";
+  return null;
 }
 
 function Flows({ data, selected, select, mutate, show }: { data: Bootstrap; selected: string | null; select: (id: string) => void; mutate: Mutate; show: (message: string) => void }) {
@@ -540,14 +554,14 @@ function MessageField({ label, value, onChange, hint }: { label: string; value: 
 function NumberField({ label, value, unit, step = 1, onChange }: { label: string; value: number; unit: string; step?: number; onChange: (value: number) => void }) { return <label className="number-field"><span>{label}</span><div><input type="number" value={value} step={step} min={0} onChange={(e) => onChange(Number(e.target.value))} /><small>{unit}</small></div></label>; }
 function SectionIntro({ title, text }: { title: string; text: string }) { return <div className="section-intro"><h3>{title}</h3><p>{text}</p></div>; }
 function Info({ label, value }: { label: string; value: string }) { return <div className="info-row"><span>{label}</span><strong>{value}</strong></div>; }
-function StatusPill({ status, label }: { status: string; label?: string }) { const normalized = ["ready", "sent", "approved"].includes(status) ? "ready" : ["error", "failed", "disconnected"].includes(status) ? "error" : ["qr", "starting", "draft"].includes(status) ? "waiting" : "idle"; return <span className={`status-pill ${normalized}`}><i />{label ?? humanStatus(status)}</span>; }
+function StatusPill({ status, label }: { status: string; label?: string }) { const normalized = ["ready", "sent"].includes(status) ? "ready" : ["error", "failed", "disconnected"].includes(status) ? "error" : ["qr", "starting", "draft", "approved"].includes(status) ? "waiting" : "idle"; return <span className={`status-pill ${normalized}`}><i />{label ?? humanStatus(status)}</span>; }
 function Empty({ title, text, compact }: { title: string; text: string; compact?: boolean }) { return <div className={`empty ${compact ? "compact" : ""}`}><span>◎</span><strong>{title}</strong><p>{text}</p></div>; }
 function Loading() { return <div className="loading"><span /><span /><span /></div>; }
 function Offline({ onRetry }: { onRetry: () => void }) { return <div className="offline-card"><span>⌁</span><h2>El motor operativo no está disponible</h2><p>Vibe Conversa necesita el servicio de automatización para leer y guardar información.</p><button className="button primary" onClick={onRetry}>Reintentar</button></div>; }
 
 function sessionTitle(session: Session) { if (session.status === "ready") return session.provider === "simulator" ? "Simulador conectado" : "WhatsApp conectado"; if (session.status === "starting") return "Iniciando sesión…"; if (session.status === "error") return "No se pudo conectar"; return "Sin dispositivo vinculado"; }
 function sessionDescription(session: Session) { if (session.status === "ready") return session.provider === "simulator" ? "Prueba el flujo completo sin usar un teléfono." : `Sesión ${session.sessionId} lista para recibir.`; return "Conecta un número secundario o trabaja primero con el simulador."; }
-function humanStatus(status: string) { const map: Record<string, string> = { idle: "Sin conectar", starting: "Iniciando", qr: "Esperando QR", ready: "Listo", disconnected: "Desconectado", error: "Error", draft: "Por revisar", approved: "Aprobado", sent: "Enviado", failed: "Error", cancelled: "Cancelado" }; return map[status] ?? status; }
+function humanStatus(status: string) { const map: Record<string, string> = { idle: "Sin conectar", starting: "Iniciando", qr: "Esperando QR", ready: "Listo", disconnected: "Desconectado", error: "Error", draft: "Por revisar", approved: "Aprobado · pendiente", sent: "Enviado", failed: "Error", cancelled: "Cancelado" }; return map[status] ?? status; }
 function humanState(state: string) { return state.replaceAll("_", " ").toLocaleLowerCase("es-MX").replace(/^./, (letter) => letter.toUpperCase()); }
 function kindLabel(kind: string) { const map: Record<string, string> = { text: "Texto", media: "Archivo", bundle: "Entrega 5/5", payment_instructions: "Cobro" }; return map[kind] ?? kind; }
 function previewPayload(payload: Record<string, any>) { if (payload.body) return payload.body; if (payload.previewBody) return payload.previewBody; if (payload.bodyTemplate) return payload.bodyTemplate.replace(/{{[A-Z0-9_]+}}/g, "••••"); if (payload.label) return payload.label; if (payload.asset?.label) return payload.asset.label; return "Contenido preparado"; }

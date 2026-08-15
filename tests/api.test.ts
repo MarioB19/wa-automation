@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Orchestrator } from "../apps/api/src/orchestrator.js";
-import { Store } from "../apps/api/src/store.js";
+import { normalizeContact, Store } from "../apps/api/src/store.js";
 import { SessionManager } from "../apps/worker/src/session-manager.js";
 import type { AiProvider } from "../apps/api/src/ai-service.js";
 import { looksLikeUsableOpenAIKey } from "../apps/api/src/ai-service.js";
@@ -18,6 +18,11 @@ afterEach(() => {
 });
 
 describe("M2/M3 persistence and safety", () => {
+  it("preserves a WhatsApp LID while canonicalizing phone JIDs", () => {
+    expect(normalizeContact("5215551230549@c.us")).toBe("5215551230549");
+    expect(normalizeContact("12345678901234@lid")).toBe("12345678901234@lid");
+  });
+
   it("no presenta una clave OpenAI recortada como configurada", () => {
     expect(looksLikeUsableOpenAIKey("sk-proj------xxxxxx")).toBe(false);
     expect(looksLikeUsableOpenAIKey(`sk-proj-${"a".repeat(48)}`)).toBe(true);

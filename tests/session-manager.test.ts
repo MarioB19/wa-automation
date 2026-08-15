@@ -2,12 +2,14 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { sessionConnectHttpResult } from "../apps/api/src/session-connect-response.js";
 import {
   DEFAULT_OPENWA_CUSTOM_USER_AGENT,
   openWaCreateOptions,
+  resolveInboundContactRef,
   SessionManager,
+  toChatId,
 } from "../apps/worker/src/session-manager.js";
 
 const temporaryDirectories: string[] = [];
@@ -33,6 +35,7 @@ describe("OpenWA production startup", () => {
     expect(options.customUserAgent).toBe(DEFAULT_OPENWA_CUSTOM_USER_AGENT);
     expect(options.customUserAgent).toContain("Chrome/151.0.0.0");
     expect(options.customUserAgent).not.toContain("WhatsApp/");
+    expect(options.onError).toBe("THROW");
   });
 
   it("accepts a trimmed OPENWA_CUSTOM_USER_AGENT override", () => {
@@ -86,6 +89,83 @@ describe("OpenWA production startup", () => {
       expect(snapshot.lastError).toContain("EACCES");
       expect(result.status).toBe(502);
       expect(result.body).toMatchObject({ error: expect.stringContaining("EACCES") });
+    } finally {
+      await session.disconnect();
+      if (previousSessionDirectory === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = previousSessionDirectory;
+    }
+  });
+
+  it("does not report ready when OpenWA fails to register the inbound listener", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "vibe-openwa-"));
+    temporaryDirectories.push(directory);
+    const previousSessionDirectory = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = directory;
+    const events = new EventEmitter();
+    const kill = vi.fn(async () => undefined);
+    const session = new SessionManager(async () => ({
+      ev: events,
+      create: async () => ({
+        onMessage: async () => false,
+        onStateChanged: async () => true,
+        isConnected: async () => true,
+        sendText: async () => undefined,
+        kill,
+      }),
+    }));
+
+    try {
+      const snapshot = await session.connectOpenWa("vibe-wa-qa");
+      const result = sessionConnectHttpResult(snapshot);
+
+      expect(snapshot.status).toBe("error");
+      expect(snapshot.lastError).toContain("listener de mensajes entrantes");
+      expect(result.status).toBe(502);
+      expect(kill).toHaveBeenCalledOnce();
+    } finally {
+      await session.disconnect();
+      if (previousSessionDirectory === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = previousSessionDirectory;
+    }
+  });
+
+  it("preserves the inbound chat JID so replies use the same addressing mode", () => {
+    expect(
+      resolveInboundContactRef({
+        from: "12345678901234@lid",
+        chatId: "12345678901234@lid",
+        sender: { id: { _serialized: "5215551230549@c.us" } },
+      }),
+    ).toBe("12345678901234@lid");
+    expect(resolveInboundContactRef({ from: "12345678901234@lid" })).toBe(
+      "12345678901234@lid",
+    );
+    expect(toChatId("12345678901234@lid")).toBe("12345678901234@lid");
+    expect(toChatId("5215551230549")).toBe("5215551230549@c.us");
+  });
+
+  it("rejects a provider-level false result instead of reporting a text as sent", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "vibe-openwa-"));
+    temporaryDirectories.push(directory);
+    const previousSessionDirectory = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = directory;
+    const events = new EventEmitter();
+    const session = new SessionManager(async () => ({
+      ev: events,
+      create: async () => ({
+        onMessage: async () => true,
+        onStateChanged: async () => true,
+        isConnected: async () => true,
+        sendText: async () => false,
+        kill: async () => undefined,
+      }),
+    }));
+
+    try {
+      expect((await session.connectOpenWa("vibe-wa-qa")).status).toBe("ready");
+      await expect(session.sendText("5215551230549", "hola")).rejects.toThrow(
+        "OpenWA rechazó",
+      );
     } finally {
       await session.disconnect();
       if (previousSessionDirectory === undefined) delete process.env.SESSION_DATA_DIR;

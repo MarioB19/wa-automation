@@ -1163,7 +1163,10 @@ export class Store {
 }
 
 export function normalizeContact(value: string): string {
-  return value.replace(/@c\.us$/i, "").replace(/\D/g, "");
+  const trimmed = value.trim();
+  const jid = /^(\d+)@(c\.us|lid)$/i.exec(trimmed);
+  if (jid) return jid[2]?.toLocaleLowerCase() === "lid" ? `${jid[1]}@lid` : jid[1]!;
+  return trimmed.replace(/\D/g, "");
 }
 
 function matchesAny(body: string, rules: FlowDefinition["activationRules"]): boolean {

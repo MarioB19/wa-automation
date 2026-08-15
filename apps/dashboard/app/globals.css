@@ -220,6 +220,7 @@ textarea { padding: 10px 11px; resize: vertical; }
 .outbox-actions { display: flex; align-items: center; gap: 8px; }
 .outbox-actions > span { margin-left: auto; font-family: var(--font-geist-mono); color: #98a09c; font-size: 8px; }
 .inline-error { width: 100%; border-radius: 8px; background: var(--red-bg); color: var(--red); padding: 8px 10px; font-size: 9px; line-height: 1.4; }
+.inline-note { width: 100%; border-radius: 8px; background: var(--amber-bg); color: #76501d; padding: 8px 10px; font-size: 9px; line-height: 1.4; }
 
 .flow-layout { height: calc(100vh - 182px); min-height: 660px; display: grid; grid-template-columns: 255px minmax(0, 1fr); background: white; border: 1px solid var(--line); border-radius: 17px; overflow: hidden; box-shadow: var(--shadow); }
 .flow-list { background: #f8f9f6; border-right: 1px solid var(--line); overflow-y: auto; }
@@ -338,7 +339,8 @@ textarea { padding: 10px 11px; resize: vertical; }
 .runtime-grid span { color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: .09em; }
 .runtime-grid strong { font-size: 11px; }
 .runtime-grid small { color: var(--muted); font-size: 9px; line-height: 1.45; }
-.allow-form { display: grid; grid-template-columns: 1fr 1.2fr auto; gap: 8px; }
+.allow-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) auto; gap: 8px; }
+.allow-form > input { min-width: 0; width: 100%; }
 .allow-list { display: grid; margin-top: 15px; }
 .allow-list > div { min-height: 54px; display: grid; grid-template-columns: 9px 1fr auto auto; gap: 9px; align-items: center; border-top: 1px solid var(--line); }
 .allow-list div div { display: grid; gap: 2px; }
