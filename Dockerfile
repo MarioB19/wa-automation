@@ -21,8 +21,8 @@ RUN npm run build:api && npm run build:dashboard
 
 ENV NODE_ENV=production
 
-RUN mkdir -p /app/data/assets /app/data/receipts /app/data/sessions \
-    && chown -R node:node /app/data
+RUN mkdir -p /app/data/assets /app/data/receipts /app/data/sessions /app/.node-persist/storage \
+    && chown -R node:node /app/data /app/.node-persist
 
 USER node
 EXPOSE 3000 8787

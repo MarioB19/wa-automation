@@ -1,0 +1,77 @@
+{
+  "$schema": "./flow-config.schema.json",
+  "configVersion": 1,
+  "publish": false,
+  "flow": {
+    "schemaVersion": 1,
+    "name": "Costura que Vende · POC",
+    "slug": "costura-poc",
+    "product": "Costura que Vende",
+    "enabled": true,
+    "isDefault": false,
+    "activationRules": [
+      { "id": "costura", "mode": "contains", "value": "costura", "enabled": true }
+    ],
+    "copy": {
+      "gate1": "¡Hola! Para orientarte bien: ¿ya coses o apenas estás aprendiendo?",
+      "gate2": "¿Quieres que te explique cómo funciona recibir todo primero y pagar después?",
+      "gate3": "Te envío el material y después realizas el pago acordado. ¿Aceptas?",
+      "remarketing1": "Cuando hagas la transferencia, mándame tu comprobante por aquí.",
+      "remarketing2": "Este es el último recordatorio. Si ya transferiste, envíame tu comprobante.",
+      "receiptRetry": "No pude leer bien el comprobante. ¿Me mandas una imagen más clara?",
+      "receiptConflict": "Voy a revisar este comprobante personalmente.",
+      "postReceiptSuccess": "✅ Recibí tu comprobante. Gracias.",
+      "paymentInstructions": "Banco: {{BANK}}\nTitular: {{HOLDER}}\nCLABE: {{CLABE}}"
+    },
+    "assets": {
+      "afterGate1": [
+        { "id": "audio_1", "label": "Audio 1", "kind": "audio", "path": "" },
+        { "id": "mockup", "label": "Mockup", "kind": "image", "path": "" }
+      ],
+      "afterGate2": [
+        { "id": "offer", "label": "Oferta", "kind": "image", "path": "" },
+        { "id": "audio_2", "label": "Audio 2", "kind": "audio", "path": "" }
+      ],
+      "deliveryBundle": [
+        { "id": "core_1", "label": "Entrega 1", "kind": "document", "path": "" },
+        { "id": "core_2", "label": "Entrega 2", "kind": "document", "path": "" },
+        { "id": "core_3", "label": "Entrega 3", "kind": "document", "path": "" },
+        { "id": "core_4", "label": "Entrega 4", "kind": "document", "path": "" },
+        { "id": "core_5", "label": "Entrega 5", "kind": "document", "path": "" }
+      ],
+      "postReceipt": []
+    },
+    "timing": {
+      "paymentDelayMinutes": 30,
+      "remarketing1Hours": 2,
+      "remarketing2Hours": 23
+    },
+    "payment": {
+      "bank": "${PAYMENT_BANK}",
+      "holder": "${PAYMENT_HOLDER}",
+      "clabe": "${PAYMENT_CLABE}",
+      "destinationLast4": ""
+    },
+    "receipt": { "approvalConfidence": 0.8 },
+    "ai": {
+      "sellerEnabled": true,
+      "sellerModel": "gpt-5-nano",
+      "sellerInstructions": "Responde como una asesora cálida, clara y honesta.",
+      "knowledgeBase": "Describe aquí el producto, alcance, precio y preguntas frecuentes.",
+      "maxReplyCharacters": 520,
+      "receiptEnabled": true,
+      "receiptModel": "gpt-5-nano"
+    }
+  },
+  "assetFiles": {
+    "audio_1": "./assets/audio-1.mp3",
+    "mockup": "./assets/mockup.webp",
+    "offer": "./assets/oferta.webp",
+    "audio_2": "./assets/audio-2.mp3",
+    "core_1": "./assets/entrega-1.pdf",
+    "core_2": "./assets/entrega-2.pdf",
+    "core_3": "./assets/entrega-3.pdf",
+    "core_4": "./assets/entrega-4.pdf",
+    "core_5": "./assets/entrega-5.pdf"
+  }
+}

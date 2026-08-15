@@ -5,12 +5,20 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   quality:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
@@ -19,5 +27,7 @@ jobs:
       - run: npm run qa
       - run: npm run lint --prefix apps/dashboard
       - run: npm test --prefix apps/dashboard
+      - name: Validate deployment scripts
+        run: bash -n scripts/*.sh
       - run: ENV_FILE=.env.production.example docker compose --env-file .env.production.example config --quiet
       - run: docker build -t vibe-conversa:ci .

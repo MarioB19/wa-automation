@@ -1,0 +1,145 @@
+name: Deploy production
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA from main to redeploy (blank = current main)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: vibe-conversa-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      vars.PRODUCTION_DEPLOY_ENABLED == 'true' &&
+      ((github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_VM_ZONE: ${{ vars.GCP_VM_ZONE }}
+      GCP_VM_NAME: ${{ vars.GCP_VM_NAME }}
+      GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      GCP_DEPLOY_SERVICE_ACCOUNT: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+    steps:
+      # Pinned action commits are the audited v4/v3 major tags at implementation time.
+      - name: Check out candidate release
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.sha || github.sha }}
+
+      - name: Validate target and configuration
+        id: release
+        env:
+          CANDIDATE_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.sha || github.sha }}
+        run: |
+          set -Eeuo pipefail
+          for variable_name in \
+            GCP_PROJECT_ID GCP_VM_ZONE GCP_VM_NAME \
+            GCP_WORKLOAD_IDENTITY_PROVIDER GCP_DEPLOY_SERVICE_ACCOUNT; do
+            if [[ -z "${!variable_name}" ]]; then
+              echo "Missing GitHub repository variable: $variable_name" >&2
+              exit 1
+            fi
+          done
+          if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Deployment requires a full 40-character Git SHA" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          git cat-file -e "$CANDIDATE_SHA^{commit}"
+          git merge-base --is-ancestor "$CANDIDATE_SHA" origin/main
+          resolved_sha="$(git rev-parse "$CANDIDATE_SHA^{commit}")"
+          echo "sha=$resolved_sha" >>"$GITHUB_OUTPUT"
+
+      - name: Package immutable release
+        id: package
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          set -Eeuo pipefail
+          archive_name="vibe-conversa-$RELEASE_SHA.tar.gz"
+          checksum_name="$archive_name.sha256"
+          deploy_script_name="vibe-conversa-deploy-$RELEASE_SHA.sh"
+          git archive --format=tar.gz --output "$RUNNER_TEMP/$archive_name" "$RELEASE_SHA"
+          (
+            cd "$RUNNER_TEMP"
+            sha256sum "$archive_name" >"$checksum_name"
+          )
+          install -m 0700 scripts/deploy-release.sh "$RUNNER_TEMP/$deploy_script_name"
+          echo "archive=$RUNNER_TEMP/$archive_name" >>"$GITHUB_OUTPUT"
+          echo "archive_name=$archive_name" >>"$GITHUB_OUTPUT"
+          echo "checksum=$RUNNER_TEMP/$checksum_name" >>"$GITHUB_OUTPUT"
+          echo "checksum_name=$checksum_name" >>"$GITHUB_OUTPUT"
+          echo "script=$RUNNER_TEMP/$deploy_script_name" >>"$GITHUB_OUTPUT"
+          echo "script_name=$deploy_script_name" >>"$GITHUB_OUTPUT"
+
+      - name: Authenticate to Google Cloud without a key
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Install Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
+
+      - name: Transfer release through IAP
+        run: |
+          set -Eeuo pipefail
+          gcloud compute scp \
+            --quiet \
+            --project "$GCP_PROJECT_ID" \
+            --zone "$GCP_VM_ZONE" \
+            --tunnel-through-iap \
+            "${{ steps.package.outputs.archive }}" \
+            "${{ steps.package.outputs.checksum }}" \
+            "${{ steps.package.outputs.script }}" \
+            "$GCP_VM_NAME:/tmp/"
+
+      - name: Deploy, verify, and roll back automatically on failure
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+          ARCHIVE_NAME: ${{ steps.package.outputs.archive_name }}
+          CHECKSUM_NAME: ${{ steps.package.outputs.checksum_name }}
+          SCRIPT_NAME: ${{ steps.package.outputs.script_name }}
+        run: |
+          set -Eeuo pipefail
+          remote_command="sudo bash /tmp/$SCRIPT_NAME --sha $RELEASE_SHA --archive /tmp/$ARCHIVE_NAME --checksum /tmp/$CHECKSUM_NAME"
+          gcloud compute ssh "$GCP_VM_NAME" \
+            --quiet \
+            --project "$GCP_PROJECT_ID" \
+            --zone "$GCP_VM_ZONE" \
+            --tunnel-through-iap \
+            --command "$remote_command"
+
+      - name: Remove transient remote script
+        if: always() && steps.package.outcome == 'success'
+        continue-on-error: true
+        env:
+          SCRIPT_NAME: ${{ steps.package.outputs.script_name }}
+        run: |
+          set -Eeuo pipefail
+          gcloud compute ssh "$GCP_VM_NAME" \
+            --quiet \
+            --project "$GCP_PROJECT_ID" \
+            --zone "$GCP_VM_ZONE" \
+            --tunnel-through-iap \
+            --command "sudo rm -f -- /tmp/$SCRIPT_NAME"

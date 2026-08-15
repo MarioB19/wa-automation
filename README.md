@@ -123,8 +123,10 @@ persistente, reinicio automático, HTTPS y contraseña de acceso. No conviene
 separar sólo el dashboard en hosting serverless porque OpenWA necesita Chromium,
 un proceso permanente y una sesión durable.
 
-Consulta [DEPLOYMENT.md](./DEPLOYMENT.md) para el procedimiento. El despliegue
-real requiere un VPS y un dominio bajo tu control.
+Consulta [DEPLOYMENT.md](./DEPLOYMENT.md) para el procedimiento y
+[docs/CI-CD.md](./docs/CI-CD.md) para el pipeline autónomo a Google Cloud con
+OIDC, IAP, healthcheck, respaldo y rollback. El despliegue real requiere un VPS
+y un dominio bajo tu control.
 
 El Centro de operaciones incluye un checklist de readiness. También puedes
 validar el servidor con `npm run preflight`; en producción acepta `APP_URL`,

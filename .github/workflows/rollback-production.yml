@@ -1,0 +1,100 @@
+name: Roll back production
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Previously deployed full SHA (blank = previous release)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: vibe-conversa-production
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    if: vars.PRODUCTION_DEPLOY_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_VM_ZONE: ${{ vars.GCP_VM_ZONE }}
+      GCP_VM_NAME: ${{ vars.GCP_VM_NAME }}
+      GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      GCP_DEPLOY_SERVICE_ACCOUNT: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+    steps:
+      - name: Check out rollback tooling
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate configuration
+        env:
+          REQUESTED_SHA: ${{ inputs.sha }}
+        run: |
+          set -Eeuo pipefail
+          for variable_name in \
+            GCP_PROJECT_ID GCP_VM_ZONE GCP_VM_NAME \
+            GCP_WORKLOAD_IDENTITY_PROVIDER GCP_DEPLOY_SERVICE_ACCOUNT; do
+            if [[ -z "${!variable_name}" ]]; then
+              echo "Missing GitHub repository variable: $variable_name" >&2
+              exit 1
+            fi
+          done
+          if [[ -n "$REQUESTED_SHA" && ! "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Rollback SHA must be empty or a full 40-character Git SHA" >&2
+            exit 1
+          fi
+
+      - name: Authenticate to Google Cloud without a key
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Install Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
+
+      - name: Transfer and run rollback
+        env:
+          REQUESTED_SHA: ${{ inputs.sha }}
+          SCRIPT_NAME: vibe-conversa-rollback-${{ github.run_id }}.sh
+        run: |
+          set -Eeuo pipefail
+          install -m 0700 scripts/rollback-release.sh "$RUNNER_TEMP/$SCRIPT_NAME"
+          gcloud compute scp \
+            --quiet \
+            --project "$GCP_PROJECT_ID" \
+            --zone "$GCP_VM_ZONE" \
+            --tunnel-through-iap \
+            "$RUNNER_TEMP/$SCRIPT_NAME" \
+            "$GCP_VM_NAME:/tmp/"
+          rollback_argument=""
+          if [[ -n "$REQUESTED_SHA" ]]; then
+            rollback_argument="--sha $REQUESTED_SHA"
+          fi
+          gcloud compute ssh "$GCP_VM_NAME" \
+            --quiet \
+            --project "$GCP_PROJECT_ID" \
+            --zone "$GCP_VM_ZONE" \
+            --tunnel-through-iap \
+            --command "sudo bash /tmp/$SCRIPT_NAME $rollback_argument"
+
+      - name: Remove transient remote script
+        if: always()
+        continue-on-error: true
+        env:
+          SCRIPT_NAME: vibe-conversa-rollback-${{ github.run_id }}.sh
+        run: |
+          set -Eeuo pipefail
+          gcloud compute ssh "$GCP_VM_NAME" \
+            --quiet \
+            --project "$GCP_PROJECT_ID" \
+            --zone "$GCP_VM_ZONE" \
+            --tunnel-through-iap \
+            --command "sudo rm -f -- /tmp/$SCRIPT_NAME"

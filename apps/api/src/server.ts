@@ -1,22 +1,26 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { loadEnvFile } from "node:process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, extname, resolve, sep } from "node:path";
 import { Orchestrator } from "./orchestrator.js";
 import { buildDeploymentReadiness } from "./readiness.js";
 import { Store } from "./store.js";
 import type { ApiEvent, FlowDefinition } from "./types.js";
-import { withFlowDefaults } from "./default-flow.js";
 import {
-  containsRawClabe,
   isCompletePaymentProfile,
-  mergePaymentEditorInput,
   paymentEditorView,
-  paymentTemplateValidationErrors,
-  paymentValidationErrors,
 } from "./payment-profile.js";
+import {
+  applyFlowConfig,
+  exportFlowConfig,
+  FlowConfigConflictError,
+  flowConfigPreflight,
+  validateFlowConfig,
+  validateFlowDefinition,
+} from "./flow-config.js";
 import { SessionManager } from "../../worker/src/session-manager.js";
+import { sessionConnectHttpResult } from "./session-connect-response.js";
 
 try {
   loadEnvFile(".env");
@@ -100,7 +104,8 @@ const server = createServer(async (request, response) => {
       const snapshot = await session.connectOpenWa(
         String(body.sessionId ?? store.getSettings().sessionId),
       );
-      return json(response, 200, snapshot);
+      const result = sessionConnectHttpResult(snapshot);
+      return json(response, result.status, result.body);
     }
 
     if (request.method === "POST" && path === "/api/session/simulator") {
@@ -222,14 +227,43 @@ const server = createServer(async (request, response) => {
       return json(response, 200, store.listFlows());
     }
 
+    if (request.method === "POST" && path === "/api/flows/validate") {
+      try {
+        return json(response, 200, {
+          valid: true,
+          ...validateFlowConfig(store, await readJson(request)),
+          deploymentReadiness: readiness(),
+        });
+      } catch (error) {
+        const status = error instanceof FlowConfigConflictError ? 409 : 400;
+        return json(response, status, { valid: false, error: safeError(error) });
+      }
+    }
+
+    if (request.method === "POST" && path === "/api/flows/apply") {
+      try {
+        const result = applyFlowConfig(store, await readJson(request));
+        notify("flow.config_applied", {
+          id: result.id,
+          slug: result.slug,
+          saved: result.saved,
+          published: result.published,
+        });
+        return json(response, 200, { ...result, deploymentReadiness: readiness() });
+      } catch (error) {
+        const status = error instanceof FlowConfigConflictError ? 409 : 400;
+        return json(response, status, { error: safeError(error) });
+      }
+    }
+
     if (request.method === "POST" && path === "/api/flows") {
       let definition: FlowDefinition;
       try {
-        definition = validateFlow(await readJson(request));
+        definition = validateFlowDefinition(await readJson(request));
       } catch (error) {
         return json(response, 400, { error: safeError(error) });
       }
-      const id = store.createFlow(definition);
+      const id = store.createFlowDraft(definition);
       notify("flow.updated", { id });
       return json(response, 201, { id });
     }
@@ -250,7 +284,7 @@ const server = createServer(async (request, response) => {
       if (!current) return json(response, 404, { error: "Not found" });
       let definition: FlowDefinition;
       try {
-        definition = validateFlow(await readJson(request), current.definition);
+        definition = validateFlowDefinition(await readJson(request), current.definition);
       } catch (error) {
         return json(response, 400, { error: safeError(error) });
       }
@@ -267,10 +301,12 @@ const server = createServer(async (request, response) => {
     if (publishMatch && request.method === "POST") {
       const draft = store.getFlow(publishMatch[1]!, "draft");
       if (!draft) return json(response, 404, { error: "Not found" });
-      try {
-        assertFlowPublishable(draft.definition);
-      } catch (error) {
-        return json(response, 400, { error: safeError(error) });
+      const preflight = flowConfigPreflight(draft.definition);
+      if (!preflight.readyToPublish) {
+        return json(response, 400, {
+          error: preflight.checks.find((check) => check.status !== "pass")?.detail,
+          preflight,
+        });
       }
       const version = store.publishFlow(publishMatch[1]!);
       notify("flow.published", { id: publishMatch[1], version });
@@ -288,7 +324,7 @@ const server = createServer(async (request, response) => {
       definition.isDefault = false;
       definition.enabled = false;
       definition.payment = { bank: "", holder: "", clabe: "", destinationLast4: "" };
-      const id = store.createFlow(definition);
+      const id = store.createFlowDraft(definition);
       notify("flow.updated", { id });
       return json(response, 201, { id });
     }
@@ -300,6 +336,15 @@ const server = createServer(async (request, response) => {
       return json(response, 200, simulationPreview(flow.definition));
     }
 
+    const exportMatch = path.match(/^\/api\/flows\/([^/]+)\/export$/);
+    if (exportMatch && request.method === "GET") {
+      try {
+        return json(response, 200, exportFlowConfig(store, decodeURIComponent(exportMatch[1]!)));
+      } catch (error) {
+        return json(response, 404, { error: safeError(error) });
+      }
+    }
+
     if (request.method === "POST" && path === "/api/assets") {
       const filename = safeFilename(String(request.headers["x-filename"] ?? "asset.bin"));
       const kind = String(request.headers["x-asset-kind"] ?? "");
@@ -309,10 +354,24 @@ const server = createServer(async (request, response) => {
       const data = await readBuffer(request, maxBytes);
       const directory = resolve("./data/assets");
       mkdirSync(directory, { recursive: true });
-      const target = resolve(directory, `${randomUUID()}${extname(filename)}`);
-      writeFileSync(target, data, { mode: 0o600 });
-      notify("asset.uploaded", { filename, bytes: data.length });
-      return json(response, 201, { path: target, filename, bytes: data.length });
+      const sha256 = createHash("sha256").update(data).digest("hex");
+      const target = resolve(directory, `${sha256}${extname(filename).toLocaleLowerCase()}`);
+      let reused = false;
+      try {
+        writeFileSync(target, data, { mode: 0o600, flag: "wx" });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        const existing = lstatSync(target);
+        const existingHash = existing.isFile() && !existing.isSymbolicLink()
+          ? createHash("sha256").update(readFileSync(target)).digest("hex")
+          : "";
+        if (existing.size !== data.length || existingHash !== sha256) {
+          throw new Error("Existing asset blob failed integrity checks");
+        }
+        reused = true;
+      }
+      notify("asset.uploaded", { filename, bytes: data.length, sha256, reused });
+      return json(response, 201, { path: target, filename, bytes: data.length, sha256, reused });
     }
 
     if (request.method === "POST" && path === "/api/test/inbound") {
@@ -473,86 +532,6 @@ async function readBuffer(request: IncomingMessage, maxBytes: number): Promise<B
   return Buffer.concat(chunks);
 }
 
-function validateFlow(input: any, existing?: FlowDefinition): FlowDefinition {
-  if (!input || input.schemaVersion !== 1 || typeof input.name !== "string") {
-    throw new Error("Invalid flow definition");
-  }
-  if (!Array.isArray(input.activationRules) || !input.copy || !input.assets || !input.timing) {
-    throw new Error("Flow definition is incomplete");
-  }
-  const { paymentDelayMinutes, remarketing1Hours, remarketing2Hours } = input.timing;
-  if (
-    ![paymentDelayMinutes, remarketing1Hours, remarketing2Hours].every(
-      (value) => typeof value === "number" && Number.isFinite(value),
-    ) ||
-    paymentDelayMinutes < 0 ||
-    paymentDelayMinutes > 1_440 ||
-    remarketing1Hours <= 0 ||
-    remarketing1Hours > 168 ||
-    remarketing2Hours <= remarketing1Hours ||
-    remarketing2Hours > 720
-  ) {
-    throw new Error("Flow timing is outside the supported range");
-  }
-  if (
-    !Array.isArray(input.assets.afterGate1) ||
-    !Array.isArray(input.assets.afterGate2) ||
-    !Array.isArray(input.assets.deliveryBundle) ||
-    !Array.isArray(input.assets.postReceipt) ||
-    input.assets.afterGate1.length !== 2 ||
-    input.assets.afterGate2.length !== 2 ||
-    input.assets.deliveryBundle.length !== 5
-  ) {
-    throw new Error("Flow must contain the 2 + 2 + 5 required assets");
-  }
-  const requiredAssets = [
-    [input.assets.afterGate1, "audio_1", "audio"],
-    [input.assets.afterGate1, "mockup", "image"],
-    [input.assets.afterGate2, "offer", "image"],
-    [input.assets.afterGate2, "audio_2", "audio"],
-    ...Array.from({ length: 5 }, (_, index) => [
-      input.assets.deliveryBundle,
-      `core_${index + 1}`,
-      "document",
-    ]),
-  ] as Array<[any[], string, string]>;
-  if (
-    requiredAssets.some(
-      ([group, id, kind]) => !group.some((asset) => asset?.id === id && asset?.kind === kind),
-    )
-  ) {
-    throw new Error("Flow asset identifiers or kinds are invalid");
-  }
-  const root = resolve("./data/assets");
-  const assets = [
-    ...input.assets.afterGate1,
-    ...input.assets.afterGate2,
-    ...input.assets.deliveryBundle,
-    ...(input.assets.postReceipt ?? []),
-  ];
-  for (const asset of assets) {
-    if (!asset.path) continue;
-    const target = resolve(String(asset.path));
-    if (!target.startsWith(`${root}${sep}`)) {
-      throw new Error("Flow assets must live inside the private asset directory");
-    }
-  }
-  const payment = input.payment
-    ? mergePaymentEditorInput(input.payment, existing?.payment)
-    : existing?.payment ?? { bank: "", holder: "", clabe: "", destinationLast4: "" };
-  const paymentErrors = paymentValidationErrors(payment);
-  if (paymentErrors.length > 0) throw new Error(paymentErrors[0]);
-  const templateErrors = paymentTemplateValidationErrors(
-    String(input.copy.paymentInstructions ?? ""),
-    false,
-  );
-  if (templateErrors.length > 0) throw new Error(templateErrors[0]);
-  if (Object.values(input.copy).some((value) => containsRawClabe(String(value ?? "")))) {
-    throw new Error("Usa {{CLABE}}; no escribas una CLABE completa dentro de los mensajes");
-  }
-  return withFlowDefaults({ ...input, payment } as FlowDefinition);
-}
-
 function simulationPreview(flow: FlowDefinition): unknown {
   const paymentPreview = renderPaymentPreview(flow);
   return {
@@ -571,17 +550,6 @@ function simulationPreview(flow: FlowDefinition): unknown {
       ...(!isCompletePaymentProfile(flow.payment) ? ["Faltan datos en la pestaña Cobro"] : []),
     ],
   };
-}
-
-function assertFlowPublishable(flow: FlowDefinition): void {
-  if (!flow.enabled) return;
-  const paymentErrors = paymentValidationErrors(flow.payment);
-  if (paymentErrors.length > 0) throw new Error(paymentErrors[0]);
-  if (!isCompletePaymentProfile(flow.payment)) {
-    throw new Error("Completa banco, titular y CLABE en la pestaña Cobro antes de publicar");
-  }
-  const templateErrors = paymentTemplateValidationErrors(flow.copy.paymentInstructions, true);
-  if (templateErrors.length > 0) throw new Error(templateErrors[0]);
 }
 
 function flowVersionEditorView<T extends { definition: FlowDefinition }>(value: T) {

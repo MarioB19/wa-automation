@@ -332,6 +332,43 @@ export class Store {
     return id;
   }
 
+  createFlowDraft(definition: FlowDefinition): string {
+    const id = randomUUID();
+    const now = Date.now();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO flows
+            (id, name, slug, enabled, is_default, active_version, draft_version, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 0, 1, ?, ?)`,
+        )
+        .run(
+          id,
+          definition.name,
+          definition.slug,
+          definition.enabled ? 1 : 0,
+          definition.isDefault ? 1 : 0,
+          now,
+          now,
+        );
+      this.db
+        .prepare(
+          `INSERT INTO flow_versions
+            (id, flow_id, version, definition_json, created_at, published_at)
+           VALUES (?, ?, 1, ?, ?, NULL)`,
+        )
+        .run(randomUUID(), id, this.serializeFlowDefinition(definition), now);
+      if (definition.isDefault) this.clearOtherDefaults(id);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    this.event("flow.draft_created", { id, name: definition.name });
+    return id;
+  }
+
   saveFlowDraft(id: string, definition: FlowDefinition): number {
     const flow = this.one<{ draft_version: number }>(
       "SELECT draft_version FROM flows WHERE id = ?",

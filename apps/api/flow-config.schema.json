@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://chat.inovaris.online/schemas/flow-config-v1.json",
+  "title": "Vibe Conversa flow configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["configVersion", "flow"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "configVersion": { "const": 1 },
+    "flowId": { "type": "string", "minLength": 1 },
+    "expectedDraftVersion": { "type": "integer", "minimum": 1 },
+    "publish": { "type": "boolean", "default": false },
+    "dryRun": { "type": "boolean", "default": false },
+    "assetFiles": {
+      "type": "object",
+      "description": "Local-only paths consumed by scripts/flow-config.mjs; the API ignores this field.",
+      "additionalProperties": { "type": ["string", "null"] }
+    },
+    "flow": { "$ref": "#/$defs/flow" }
+  },
+  "$defs": {
+    "flow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion", "name", "slug", "product", "enabled", "isDefault",
+        "activationRules", "copy", "assets", "timing", "payment", "receipt", "ai"
+      ],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "slug": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "maxLength": 120
+        },
+        "product": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "enabled": { "type": "boolean" },
+        "isDefault": { "type": "boolean" },
+        "activationRules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "mode", "value", "enabled"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1, "maxLength": 100 },
+              "mode": { "enum": ["contains", "exact", "starts_with", "regex"] },
+              "value": { "type": "string", "minLength": 1, "maxLength": 500 },
+              "enabled": { "type": "boolean" }
+            }
+          }
+        },
+        "copy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "gate1", "gate2", "gate3", "remarketing1", "remarketing2", "receiptRetry",
+            "receiptConflict", "postReceiptSuccess", "paymentInstructions"
+          ],
+          "properties": {
+            "gate1": { "$ref": "#/$defs/message" },
+            "gate2": { "$ref": "#/$defs/message" },
+            "gate3": { "$ref": "#/$defs/message" },
+            "remarketing1": { "$ref": "#/$defs/message" },
+            "remarketing2": { "$ref": "#/$defs/message" },
+            "receiptRetry": { "$ref": "#/$defs/message" },
+            "receiptConflict": { "$ref": "#/$defs/message" },
+            "postReceiptSuccess": { "$ref": "#/$defs/message" },
+            "paymentInstructions": {
+              "allOf": [
+                { "$ref": "#/$defs/message" },
+                { "description": "For publish, must include {{BANK}}, {{HOLDER}} and {{CLABE}}." }
+              ]
+            }
+          }
+        },
+        "assets": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["afterGate1", "afterGate2", "deliveryBundle", "postReceipt"],
+          "properties": {
+            "afterGate1": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "$ref": "#/$defs/asset" } },
+            "afterGate2": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "$ref": "#/$defs/asset" } },
+            "deliveryBundle": { "type": "array", "minItems": 5, "maxItems": 5, "items": { "$ref": "#/$defs/asset" } },
+            "postReceipt": { "type": "array", "items": { "$ref": "#/$defs/asset" } }
+          }
+        },
+        "timing": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["paymentDelayMinutes", "remarketing1Hours", "remarketing2Hours"],
+          "properties": {
+            "paymentDelayMinutes": { "type": "number", "minimum": 0, "maximum": 1440 },
+            "remarketing1Hours": { "type": "number", "exclusiveMinimum": 0, "maximum": 168 },
+            "remarketing2Hours": { "type": "number", "exclusiveMinimum": 0, "maximum": 720 }
+          }
+        },
+        "payment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["bank", "holder", "clabe"],
+          "properties": {
+            "bank": { "type": "string", "maxLength": 80 },
+            "holder": { "type": "string", "maxLength": 120 },
+            "clabe": {
+              "type": "string",
+              "description": "Write-only. Prefer ${PAYMENT_CLABE}; the API never returns the stored value.",
+              "writeOnly": true
+            },
+            "destinationLast4": { "type": "string", "pattern": "^(|[0-9]{4})$", "readOnly": true },
+            "clabeConfigured": { "type": "boolean", "readOnly": true }
+          }
+        },
+        "receipt": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["approvalConfidence"],
+          "properties": { "approvalConfidence": { "type": "number", "minimum": 0, "maximum": 1 } }
+        },
+        "ai": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "sellerEnabled", "sellerModel", "sellerInstructions", "knowledgeBase",
+            "maxReplyCharacters", "receiptEnabled", "receiptModel"
+          ],
+          "properties": {
+            "sellerEnabled": { "type": "boolean" },
+            "sellerModel": { "type": "string", "minLength": 1, "maxLength": 100 },
+            "sellerInstructions": { "type": "string", "minLength": 1, "maxLength": 8000 },
+            "knowledgeBase": { "type": "string", "minLength": 1, "maxLength": 40000 },
+            "maxReplyCharacters": { "type": "integer", "minimum": 80, "maximum": 4000 },
+            "receiptEnabled": { "type": "boolean" },
+            "receiptModel": { "type": "string", "minLength": 1, "maxLength": 100 }
+          }
+        }
+      }
+    },
+    "message": { "type": "string", "minLength": 1, "maxLength": 8000 },
+    "asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "kind", "path"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "kind": { "enum": ["audio", "image", "document"] },
+        "path": { "type": "string", "description": "Managed by the upload API; leave blank in portable files." },
+        "filename": { "type": "string", "maxLength": 255 }
+      }
+    }
+  }
+}

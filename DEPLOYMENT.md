@@ -121,13 +121,17 @@ El respaldo contiene sesión, comprobantes, base y llave local: nunca lo guardes
 en el repositorio. Cifra la copia offsite y prueba la restauración en un volumen
 separado antes de abrir el número al público.
 
-## Actualización
+## Actualización y CI/CD
 
-```bash
-git pull --ff-only
-docker compose --env-file .env.production up -d --build
-docker compose --env-file .env.production ps
-```
+Producción usa releases inmutables enviados por GitHub Actions a través de
+Google IAP. Un CI exitoso de `main` despliega automáticamente; la VM no guarda
+un token de GitHub y GitHub no guarda los secretos de la aplicación. Antes del
+cambio se respalda el volumen y un fallo de salud restaura la imagen anterior.
+
+El bootstrap único, variables, rollback y diagnóstico están documentados en
+[docs/CI-CD.md](./docs/CI-CD.md). No uses `git pull && docker compose up --build`
+después de habilitar el pipeline: mezclar ambos caminos rompe la trazabilidad
+del SHA activo.
 
 ## Controles obligatorios
 
@@ -137,3 +141,5 @@ docker compose --env-file .env.production ps
 - Restringe SSH por llave y activa firewall.
 - Nunca guardes `.env.production` ni el volumen en Git.
 - Revisa manualmente todo pago antes de marcarlo `RECONCILED`.
+- Recuerda que este despliegue opera un POC experimental con OpenWA, no un canal
+  oficial o definitivo para WhatsApp.

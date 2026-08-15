@@ -14,6 +14,10 @@ interface WaClient {
   logout?(): Promise<void>;
 }
 
+type OpenWaModuleLoader = () => Promise<any>;
+
+const loadOpenWaModule: OpenWaModuleLoader = () => import("@open-wa/wa-automate");
+
 export interface SessionSnapshot {
   provider: "openwa" | "simulator";
   status: SessionStatus;
@@ -44,6 +48,10 @@ export class SessionManager extends EventEmitter {
     lastReadyAt: null,
     updatedAt: Date.now(),
   };
+
+  constructor(private readonly openWaModuleLoader: OpenWaModuleLoader = loadOpenWaModule) {
+    super();
+  }
 
   getSnapshot(): SessionSnapshot {
     return { ...this.snapshot };
@@ -113,11 +121,11 @@ export class SessionManager extends EventEmitter {
       lastError: null,
     });
 
-    const sessionDataPath = resolve(process.env.SESSION_DATA_DIR ?? "./data/sessions");
-    mkdirSync(sessionDataPath, { recursive: true });
-
     try {
-      const module: any = await import("@open-wa/wa-automate");
+      const sessionDataPath = resolve(process.env.SESSION_DATA_DIR ?? "./data/sessions");
+      mkdirSync(sessionDataPath, { recursive: true });
+
+      const module: any = await this.openWaModuleLoader();
       const create = module.create ?? module.default?.create;
       const ev = module.ev ?? module.default?.ev;
       if (typeof create !== "function") throw new Error("OpenWA create() unavailable");
@@ -146,18 +154,7 @@ export class SessionManager extends EventEmitter {
       this.qrCleanup = cleanupQr;
       ev?.on?.(qrEvent, qrListener);
 
-      const client: WaClient = await create({
-        sessionId,
-        sessionDataPath,
-        multiDevice: true,
-        headless: process.env.OPENWA_HEADLESS !== "false",
-        useChrome: process.env.OPENWA_USE_CHROME !== "false",
-        authTimeout: 0,
-        qrTimeout: 0,
-        killProcessOnBrowserClose: false,
-        logConsole: false,
-        popup: false,
-      });
+      const client: WaClient = await create(openWaCreateOptions(sessionId, sessionDataPath));
       if (generation !== this.connectionGeneration || !this.autoReconnect) {
         await killClient(client);
         return this.getSnapshot();
@@ -223,7 +220,12 @@ export class SessionManager extends EventEmitter {
       }
       this.client = null;
       this.setSnapshot({ status: "error", lastError: safeError(error) });
-      this.scheduleReconnect();
+      if (isFatalRuntimeError(error)) {
+        this.autoReconnect = false;
+        this.clearReconnectTimer();
+      } else {
+        this.scheduleReconnect();
+      }
     } finally {
       if (generation === this.connectionGeneration) this.qrCleanup?.();
     }
@@ -353,6 +355,30 @@ export class SessionManager extends EventEmitter {
   }
 }
 
+export function openWaCreateOptions(
+  sessionId: string,
+  sessionDataPath: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): Record<string, unknown> {
+  const executablePath =
+    environment.OPENWA_EXECUTABLE_PATH ||
+    environment.PUPPETEER_EXECUTABLE_PATH ||
+    environment.CHROME_PATH;
+  return {
+    sessionId,
+    sessionDataPath,
+    multiDevice: true,
+    headless: environment.OPENWA_HEADLESS !== "false",
+    useChrome: environment.OPENWA_USE_CHROME !== "false",
+    ...(executablePath ? { executablePath } : {}),
+    authTimeout: 0,
+    qrTimeout: 0,
+    killProcessOnBrowserClose: false,
+    logConsole: false,
+    popup: false,
+  };
+}
+
 async function killClient(client: WaClient): Promise<void> {
   try {
     await client.kill?.();
@@ -375,6 +401,13 @@ function normalizeMessageType(type: string | undefined, mimetype: string | undef
 
 function safeError(error: unknown): string {
   return error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500);
+}
+
+function isFatalRuntimeError(error: unknown): boolean {
+  const code = typeof error === "object" && error !== null && "code" in error
+    ? String(error.code)
+    : "";
+  return code === "EACCES" || code === "EPERM";
 }
 
 function extensionFor(mimeType: string): string {
