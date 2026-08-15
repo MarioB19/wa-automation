@@ -12,7 +12,8 @@ import {
 } from "../../../packages/domain/src/index.js";
 import type { SessionManager } from "../../worker/src/session-manager.js";
 import type { FlowAsset, FlowDefinition, InboundEnvelope } from "./types.js";
-import { flowAi, OpenAIService, type AiProvider } from "./ai-service.js";
+import { aiFlowContext, flowAi, OpenAIService, type AiProvider } from "./ai-service.js";
+import { redactPaymentTemplate, renderPaymentTemplate } from "./payment-profile.js";
 import { Store } from "./store.js";
 
 export class Orchestrator {
@@ -337,7 +338,7 @@ export class Orchestrator {
     try {
       const history = this.store.getRecentMessages(conversation.id, 10);
       const decision = await this.ai.answerSeller({
-        flow,
+        flow: aiFlowContext(flow),
         state: conversation.domain.state,
         message: body,
         history: history.slice(0, -1),
@@ -413,14 +414,13 @@ export class Orchestrator {
     const startedAt = Date.now();
     try {
       const analysis = await this.ai.analyzeReceipt({
-        flow,
+        flow: aiFlowContext(flow),
         path: media.path,
         mimeType: media.mimeType,
       });
-      const expectedDestinationLast4 = (process.env.PAYMENT_DESTINATION_LAST4 ?? "")
-        .split(",")
-        .map((value) => value.trim())
-        .filter(Boolean);
+      const expectedDestinationLast4 = flow.payment.destinationLast4
+        ? [flow.payment.destinationLast4]
+        : [];
       const validation = validateReceiptAnalysis(analysis, {
         mediaSha256: effect.mediaSha256,
         priorApprovedHashes: this.store.getApprovedReceiptHashes(),
@@ -485,13 +485,15 @@ export class Orchestrator {
         await this.session.sendText(contactRef, payload.body);
         this.store.appendMessage(item.conversation_id, "outbound", "text", payload.body, "sent");
       } else if (item.kind === "payment_instructions") {
-        const body = renderSecretTemplate(payload.bodyTemplate);
+        const flow = conversationFlow(this.store, conversation);
+        if (!flow) throw new Error("Conversation payment flow is unavailable");
+        const body = renderPaymentTemplate(payload.bodyTemplate, flow.payment);
         await this.session.sendText(contactRef, body);
         this.store.appendMessage(
           item.conversation_id,
           "outbound",
           "text",
-          redactSecretTemplate(payload.bodyTemplate),
+          redactPaymentTemplate(payload.bodyTemplate),
           "sent",
         );
       } else if (item.kind === "media") {
@@ -614,18 +616,6 @@ function isReceiptEligible(state: Conversation["state"]): boolean {
     "CLOSED_UNPAID",
     "AWAITING_RECEIPT_RETRY",
   ].includes(state);
-}
-
-function renderSecretTemplate(template: string): string {
-  return template.replace(/{{([A-Z0-9_]+)}}/g, (_full, name: string) => {
-    const value = process.env[`PAYMENT_${name}`];
-    if (!value) throw new Error(`Missing PAYMENT_${name}`);
-    return value;
-  });
-}
-
-function redactSecretTemplate(template: string): string {
-  return template.replace(/{{([A-Z0-9_]+)}}/g, "••••");
 }
 
 function safeError(error: unknown): string {

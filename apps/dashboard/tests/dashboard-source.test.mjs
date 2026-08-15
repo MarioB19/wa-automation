@@ -17,6 +17,16 @@ test("ships the operator console instead of starter UI", async () => {
   assert.match(consoleSource, /Vendedor conversacional/);
   assert.match(consoleSource, /Cualquier inbound/);
   assert.match(consoleSource, /gpt-5-nano/);
+  assert.match(consoleSource, /\["payment", "Cobro"\]/);
+  assert.match(consoleSource, /Cuenta para recibir transferencias/);
+  assert.match(consoleSource, /CLABE de reemplazo/);
+  assert.match(consoleSource, /destinationLast4/);
+  assert.match(consoleSource, /clabeConfigured/);
+  assert.match(consoleSource, /Quitar CLABE del flujo/);
+  assert.match(consoleSource, /Configuración versionada/);
+  assert.match(consoleSource, /if \(!\(await save\(\)\)\) return/);
+  assert.match(consoleSource, /\[selected, draftVersion\]/);
+  assert.doesNotMatch(consoleSource, /valor real se lee del entorno/);
   assert.doesNotMatch(consoleSource, /POC · M2 \+ M3/);
   assert.doesNotMatch(page, /SkeletonPreview/);
 });

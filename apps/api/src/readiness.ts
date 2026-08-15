@@ -7,8 +7,11 @@ import type {
   FlowDefinition,
 } from "./types.js";
 import type { SessionSnapshot } from "../../worker/src/session-manager.js";
-
-const REQUIRED_PAYMENT_PLACEHOLDERS = ["BANK", "HOLDER", "CLABE"] as const;
+import {
+  isCompletePaymentProfile,
+  paymentTemplateValidationErrors,
+  paymentValidationErrors,
+} from "./payment-profile.js";
 
 export function buildDeploymentReadiness(input: {
   store: Store;
@@ -26,17 +29,19 @@ export function buildDeploymentReadiness(input: {
   const missingAssets = requiredAssets.filter(
     ({ asset, kind }) => !asset || asset.kind !== kind || !isReadableFile(asset.path),
   ).length;
-  const paymentTemplate = flow?.copy.paymentInstructions ?? "";
-  const missingPlaceholders = REQUIRED_PAYMENT_PLACEHOLDERS.filter(
-    (name) => !paymentTemplate.includes(`{{${name}}}`),
+  const flowsWithTemplateIssues = activeFlows.filter(
+    (item) => paymentTemplateValidationErrors(item.copy.paymentInstructions, true).length > 0,
   );
-  const bank = process.env.PAYMENT_BANK?.trim() ?? "";
-  const holder = process.env.PAYMENT_HOLDER?.trim() ?? "";
-  const clabe = (process.env.PAYMENT_CLABE ?? "").replace(/\D/g, "");
-  const destinations = (process.env.PAYMENT_DESTINATION_LAST4 ?? "")
-    .split(",")
-    .map((value) => value.trim())
-    .filter(Boolean);
+  const flowsWithPaymentIssues = activeFlows.filter(
+    (item) =>
+      !isCompletePaymentProfile(item.payment) ||
+      paymentValidationErrors(item.payment).length > 0,
+  );
+  const flowsWithDestinationIssues = activeFlows.filter(
+    (item) =>
+      item.payment.clabe.length !== 18 ||
+      item.payment.destinationLast4 !== item.payment.clabe.slice(-4),
+  );
 
   const checks: DeploymentReadinessCheck[] = [
     check("database", "Base de datos", "server", true, "SQLite abrió y respondió correctamente."),
@@ -71,28 +76,28 @@ export function buildDeploymentReadiness(input: {
       "payment_template",
       "Mensaje bancario",
       "server",
-      Boolean(flow) && missingPlaceholders.length === 0,
-      missingPlaceholders.length === 0
-        ? "El mensaje inserta banco, titular y CLABE desde secretos."
-        : `Faltan placeholders: ${missingPlaceholders.map((name) => `{{${name}}}`).join(", ")}.`,
+      activeFlows.length > 0 && flowsWithTemplateIssues.length === 0,
+      activeFlows.length > 0 && flowsWithTemplateIssues.length === 0
+        ? "Cada flujo activo inserta banco, titular y CLABE desde su versión publicada."
+        : flowIssueDetail(flowsWithTemplateIssues, "Corrige los placeholders del mensaje bancario"),
     ),
     check(
       "payment_secrets",
-      "Datos bancarios",
+      "Datos bancarios por flujo",
       "server",
-      bank.length >= 2 && holder.length >= 3 && clabe.length === 18,
-      bank.length >= 2 && holder.length >= 3 && clabe.length === 18
-        ? "Banco, titular y CLABE tienen formato utilizable."
-        : "Configura PAYMENT_BANK, PAYMENT_HOLDER y una CLABE de 18 dígitos.",
+      activeFlows.length > 0 && flowsWithPaymentIssues.length === 0,
+      activeFlows.length > 0 && flowsWithPaymentIssues.length === 0
+        ? "Banco, titular y CLABE están completos en cada flujo activo."
+        : flowIssueDetail(flowsWithPaymentIssues, "Completa Flujos → Cobro"),
     ),
     check(
       "payment_destination",
       "Destino del comprobante",
       "server",
-      clabe.length === 18 && destinations.includes(clabe.slice(-4)),
-      clabe.length === 18 && destinations.includes(clabe.slice(-4))
-        ? "La terminación esperada coincide con la CLABE configurada."
-        : "PAYMENT_DESTINATION_LAST4 debe incluir los últimos 4 dígitos de la CLABE.",
+      activeFlows.length > 0 && flowsWithDestinationIssues.length === 0,
+      activeFlows.length > 0 && flowsWithDestinationIssues.length === 0
+        ? "La terminación esperada se deriva de la CLABE de cada flujo."
+        : flowIssueDetail(flowsWithDestinationIssues, "Reemplaza la CLABE para recalcular la terminación"),
     ),
     check(
       "openai",
@@ -168,6 +173,13 @@ function requiredFlowAssets(flow: FlowDefinition) {
       kind: "document",
     })),
   ];
+}
+
+function flowIssueDetail(flows: FlowDefinition[], instruction: string): string {
+  if (flows.length === 0) return `${instruction}; no existe un flujo activo para validar.`;
+  const names = flows.slice(0, 3).map((flow) => flow.name).join(", ");
+  const remainder = flows.length > 3 ? ` y ${flows.length - 3} más` : "";
+  return `${instruction}: ${names}${remainder}.`;
 }
 
 function isReadableFile(path: string | undefined): boolean {

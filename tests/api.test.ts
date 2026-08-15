@@ -81,6 +81,89 @@ describe("M2/M3 persistence and safety", () => {
     store.close();
   });
 
+  it("sends the payment profile pinned to the conversation without persisting its CLABE in messages", async () => {
+    const { store } = testStore();
+    const flow = store.listFlows()[0]!;
+    const accountA = paymentProfile("Banco original", "Titular original");
+    const firstDraft = store.getFlow(flow.id, "draft")!;
+    firstDraft.definition.payment = accountA;
+    store.saveFlowDraft(flow.id, firstDraft.definition);
+    store.publishFlow(flow.id);
+
+    const session = new CapturingSessionManager();
+    session.useSimulator();
+    const orchestrator = new Orchestrator(store, session, () => undefined);
+    const contactRef = "5215551000092";
+    store.addAllowlist(contactRef, "Pinned payment");
+    store.updateSettings({
+      operatingMode: "closed_loop",
+      outboxMode: "preview",
+      globalKillSwitch: false,
+    });
+
+    await orchestrator.handleInbound({
+      providerMessageId: "pay-pin-start",
+      contactRef,
+      body: "costura",
+      type: "text",
+      at: 1_000,
+    });
+    const conversation = store.listConversations()[0]!;
+
+    const nextDraft = store.getFlow(flow.id, "draft")!;
+    nextDraft.definition.payment = paymentProfile("Banco nuevo", "Titular nuevo");
+    store.saveFlowDraft(flow.id, nextDraft.definition);
+    store.publishFlow(flow.id);
+
+    await orchestrator.applyInput(conversation.id, {
+      id: "pay-pin-profile",
+      type: "inbound_text",
+      intent: "reply",
+      at: 2_000,
+    });
+    await orchestrator.applyInput(conversation.id, {
+      id: "pay-pin-pitch",
+      type: "inbound_text",
+      intent: "affirmative",
+      at: 3_000,
+    });
+    await orchestrator.applyInput(conversation.id, {
+      id: "pay-pin-agreement",
+      type: "inbound_text",
+      intent: "accept_agreement",
+      at: 4_000,
+    });
+    await orchestrator.applyInput(conversation.id, {
+      id: "pay-pin-delivery",
+      type: "delivery_completed",
+      deliveredCount: 5,
+      at: 5_000,
+    });
+    await orchestrator.applyInput(conversation.id, {
+      id: "pay-pin-timer",
+      type: "timer_fired",
+      timer: "send_payment_instructions",
+      at: 6_000,
+    });
+
+    const paymentDraft = (store.listOutbox("draft") as Array<{
+      id: string;
+      kind: string;
+      payload: unknown;
+    }>).find((item) => item.kind === "payment_instructions");
+    expect(paymentDraft).toBeTruthy();
+    expect(JSON.stringify(paymentDraft)).not.toContain(accountA.clabe);
+
+    await orchestrator.approveOutbox(paymentDraft!.id);
+
+    expect(session.sentTexts.at(-1)).toContain("Banco: Banco original");
+    expect(session.sentTexts.at(-1)).toContain(`CLABE: ${accountA.clabe}`);
+    expect(session.sentTexts.at(-1)).not.toContain("Banco nuevo");
+    expect(JSON.stringify(store.getRecentMessages(conversation.id))).not.toContain(accountA.clabe);
+    expect(JSON.stringify(store.getRecentMessages(conversation.id))).toContain("••••");
+    store.close();
+  });
+
   it("requires the exact nine readable flow assets for readiness", () => {
     const { store, directory } = testStore();
     const flow = store.listFlows()[0]!;
@@ -115,6 +198,39 @@ describe("M2/M3 persistence and safety", () => {
       session: new SessionManager().useSimulator(),
     });
     expect(notReady.checks.find((check) => check.id === "flow_assets")?.status).toBe("pending");
+    store.close();
+  });
+
+  it("requires valid payment data in every active flow", () => {
+    const { store } = testStore();
+    const primary = store.listFlows()[0]!;
+    const primaryDraft = store.getFlow(primary.id, "draft")!;
+    primaryDraft.definition.payment = paymentProfile("Banco principal", "Titular principal");
+    store.saveFlowDraft(primary.id, primaryDraft.definition);
+    store.publishFlow(primary.id);
+
+    const before = buildDeploymentReadiness({
+      store,
+      ai: fakeAi().status(),
+      session: new SessionManager().useSimulator(),
+    });
+    expect(before.checks.find((check) => check.id === "payment_secrets")?.status).toBe("pass");
+
+    const second = structuredClone(primaryDraft.definition);
+    second.name = "Segundo flujo";
+    second.slug = "segundo-flujo";
+    second.isDefault = false;
+    second.enabled = true;
+    second.payment = { bank: "", holder: "", clabe: "", destinationLast4: "" };
+    store.createFlow(second);
+
+    const after = buildDeploymentReadiness({
+      store,
+      ai: fakeAi().status(),
+      session: new SessionManager().useSimulator(),
+    });
+    expect(after.checks.find((check) => check.id === "payment_secrets")?.status).toBe("pending");
+    expect(after.checks.find((check) => check.id === "payment_destination")?.status).toBe("pending");
     store.close();
   });
 
@@ -359,6 +475,71 @@ describe("M2/M3 persistence and safety", () => {
     store.close();
   });
 
+  it("uses the conversation flow destination when validating a receipt", async () => {
+    const { store, directory } = testStore();
+    const flow = store.listFlows()[0]!;
+    const draft = store.getFlow(flow.id, "draft")!;
+    draft.definition.payment = paymentProfile("Banco destino", "Titular destino");
+    store.saveFlowDraft(flow.id, draft.definition);
+    store.publishFlow(flow.id);
+
+    const session = new SessionManager();
+    session.useSimulator();
+    const baseAi = fakeAi();
+    const mismatchedAi: AiProvider = {
+      ...baseAi,
+      analyzeReceipt: async () => ({
+        documentLikelyValid: true,
+        amount: 97,
+        currency: "MXN",
+        date: "2026-08-13",
+        originBank: "Banco de prueba",
+        recipient: "Titular destino",
+        destinationLast4: "0000",
+        reference: "MISMATCH-001",
+        statusSeen: "completed",
+        confidence: 0.97,
+        reasons: [],
+      }),
+    };
+    const orchestrator = new Orchestrator(store, session, () => undefined, mismatchedAi);
+    const contactRef = "5215551000093";
+    store.addAllowlist(contactRef, "Receipt destination");
+    store.updateSettings({ operatingMode: "closed_loop", globalKillSwitch: true });
+
+    await orchestrator.handleInbound({
+      providerMessageId: "dest-start",
+      contactRef,
+      body: "costura",
+      type: "text",
+      at: 1_000,
+    });
+    const id = store.listConversations()[0]!.id;
+    await orchestrator.applyInput(id, { id: "dest-profile", type: "inbound_text", intent: "reply", at: 2_000 });
+    await orchestrator.applyInput(id, { id: "dest-pitch", type: "inbound_text", intent: "affirmative", at: 3_000 });
+    await orchestrator.applyInput(id, { id: "dest-agreement", type: "inbound_text", intent: "accept_agreement", at: 4_000 });
+    await orchestrator.applyInput(id, { id: "dest-delivery", type: "delivery_completed", deliveredCount: 5, at: 5_000 });
+    await orchestrator.applyInput(id, { id: "dest-payment-job", type: "timer_fired", timer: "send_payment_instructions", at: 6_000 });
+    await orchestrator.applyInput(id, { id: "dest-payment-sent", type: "payment_instructions_sent", at: 7_000 });
+
+    const mediaPath = join(directory, "mismatched-receipt.png");
+    writeFileSync(mediaPath, Buffer.from("fake-receipt-image"));
+    await orchestrator.handleInbound({
+      providerMessageId: "dest-receipt",
+      contactRef,
+      body: "comprobante.png",
+      type: "image",
+      mediaPath,
+      mediaSha256: "receipt-hash-destination-mismatch",
+      mimeType: "image/png",
+      at: 8_000,
+    });
+
+    expect(store.getConversation(id)?.state).toBe("HUMAN_HANDOFF");
+    expect(store.getConversation(id)?.humanControl).toBe(true);
+    store.close();
+  });
+
   it("reserves receipt upload attempts atomically before media is stored", async () => {
     const { store } = testStore();
     const session = new SessionManager();
@@ -425,5 +606,22 @@ function testStore(): { store: Store; directory: string } {
   return {
     directory,
     store: new Store(join(directory, "test.sqlite"), join(directory, "test.key")),
+  };
+}
+
+class CapturingSessionManager extends SessionManager {
+  readonly sentTexts: string[] = [];
+
+  override async sendText(_contactRef: string, body: string): Promise<void> {
+    this.sentTexts.push(body);
+  }
+}
+
+function paymentProfile(bank: string, holder: string) {
+  return {
+    bank,
+    holder,
+    clabe: "032180000118359719",
+    destinationLast4: "9719",
   };
 }

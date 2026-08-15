@@ -20,9 +20,11 @@ hosting mantiene Chromium, OpenWA, scheduler y SQLite funcionando continuamente.
    ```bash
    install -m 600 .env.production.example .env.production
    ```
-2. Configura `APP_DOMAIN`, datos bancarios y la clave de OpenAI.
-   Mantén `CONTACT_POLICY=all_inbound` para atención pública o usa `allowlist`
-   durante el QA. El modelo económico predeterminado es `gpt-5-nano`.
+2. Configura `APP_DOMAIN` y `OPENAI_API_KEY` en `.env.production`. Los datos
+   bancarios no van en el archivo de entorno: se definen por flujo desde el
+   dashboard. Mantén `CONTACT_POLICY=all_inbound` para atención pública o usa
+   `allowlist` durante el QA. El modelo económico predeterminado es
+   `gpt-5-nano`.
 3. Genera el hash de acceso:
 
    ```bash
@@ -39,9 +41,13 @@ hosting mantiene Chromium, OpenWA, scheduler y SQLite funcionando continuamente.
    docker compose --env-file .env.production up -d
    ```
 
-6. Abre el dominio e inicia sesión. En **Flujos → Archivos**, carga los 9
-   archivos requeridos y publica la versión. Verifica también que el mensaje
-   bancario conserve `{{BANK}}`, `{{HOLDER}}` y `{{CLABE}}`.
+6. Abre el dominio e inicia sesión. En **Flujos → Cobro**, configura banco,
+   titular y CLABE para cada flujo. La CLABE se guarda cifrada y la terminación
+   se deriva automáticamente de sus últimos cuatro dígitos; no se configura por
+   separado. Después, en **Flujos → Archivos**, carga los 9 archivos requeridos
+   y publica la versión. Verifica también que el mensaje bancario conserve
+   `{{BANK}}`, `{{HOLDER}}` y `{{CLABE}}`; sus valores se resuelven desde el
+   perfil de cobro del flujo.
 7. Ejecuta el preflight y, cuando el servidor esté listo, escanea el QR.
 
 > `env_file:` alimenta al contenedor, pero no interpola el dominio ni las

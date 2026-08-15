@@ -4,15 +4,30 @@ import { dirname, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { newConversation, type Conversation } from "../../../packages/domain/src/index.js";
 import { DEFAULT_COSTURA_FLOW, withFlowDefaults } from "./default-flow.js";
+import {
+  legacyPaymentFromEnvironment,
+  normalizeFlowPayment,
+} from "./payment-profile.js";
 import { LocalPrivacy } from "./privacy.js";
 import type {
   AppSettings,
   ConversationRecord,
   FlowDefinition,
+  FlowPaymentProfile,
   InboundEnvelope,
 } from "./types.js";
 
 type SqlValue = string | number | bigint | null;
+
+const PAYMENT_STORAGE_NAMESPACE = "vibe-flow-payment:";
+const PAYMENT_STORAGE_PREFIX = `${PAYMENT_STORAGE_NAMESPACE}v1:`;
+const PAYMENT_FIELDS = ["bank", "holder", "clabe", "destinationLast4"] as const;
+
+type PaymentField = (typeof PAYMENT_FIELDS)[number];
+type StoredPaymentProfile = Partial<Record<PaymentField, unknown>>;
+type StoredFlowDefinition = Omit<FlowDefinition, "payment"> & {
+  payment?: StoredPaymentProfile;
+};
 
 export class Store {
   private readonly db: Database.Database;
@@ -28,6 +43,7 @@ export class Store {
     this.db = new Database(absolute);
     this.db.exec("PRAGMA journal_mode = WAL");
     this.db.exec("PRAGMA foreign_keys = ON");
+    this.db.exec("PRAGMA secure_delete = ON");
     this.migrate();
     this.seed();
   }
@@ -252,7 +268,7 @@ export class Store {
       ? {
           id,
           version: number,
-          definition: withFlowDefaults(JSON.parse(row.definition_json)),
+          definition: this.deserializeFlowDefinition(row.definition_json),
           publishedAt: row.published_at,
         }
       : null;
@@ -273,7 +289,7 @@ export class Store {
       ? {
           id,
           version,
-          definition: withFlowDefaults(JSON.parse(row.definition_json)),
+          definition: this.deserializeFlowDefinition(row.definition_json),
           publishedAt: row.published_at,
         }
       : null;
@@ -305,7 +321,7 @@ export class Store {
             (id, flow_id, version, definition_json, created_at, published_at)
            VALUES (?, ?, 1, ?, ?, ?)`,
         )
-        .run(randomUUID(), id, JSON.stringify(definition), now, now);
+        .run(randomUUID(), id, this.serializeFlowDefinition(definition), now, now);
       if (definition.isDefault) this.clearOtherDefaults(id);
       this.db.exec("COMMIT");
     } catch (error) {
@@ -332,7 +348,7 @@ export class Store {
             (id, flow_id, version, definition_json, created_at, published_at)
            VALUES (?, ?, ?, ?, ?, NULL)`,
         )
-        .run(randomUUID(), id, version, JSON.stringify(definition), now);
+        .run(randomUUID(), id, version, this.serializeFlowDefinition(definition), now);
       this.db
         .prepare(
           `UPDATE flows SET name = ?, slug = ?, enabled = ?, is_default = ?,
@@ -409,7 +425,10 @@ export class Store {
     if (!conversation) {
       const flow = this.matchFlow(envelope.body);
       const id = randomUUID();
-      const domain = newConversation(id, process.env.PAYMENT_PROFILE_ID ?? "costura-test");
+      const domain = newConversation(
+        id,
+        flow ? `${flow.definition.slug}:v${flow.version}` : "unassigned",
+      );
       this.db
         .prepare(
           `INSERT INTO conversations
@@ -907,6 +926,21 @@ export class Store {
     if (!conversationColumns.some((column) => column.name === "flow_version")) {
       this.db.exec("ALTER TABLE conversations ADD COLUMN flow_version INTEGER");
     }
+    const pinnedLegacyConversations = this.db
+      .prepare(
+        `UPDATE conversations
+         SET flow_version = (
+           SELECT active_version FROM flows WHERE flows.id = conversations.flow_id
+         )
+         WHERE flow_id IS NOT NULL AND flow_version IS NULL`,
+      )
+      .run().changes;
+    if (pinnedLegacyConversations > 0) {
+      this.event("conversation.flow_version_migrated", {
+        conversations: pinnedLegacyConversations,
+      });
+    }
+    this.migrateLegacyFlowPayments();
     this.db.exec("PRAGMA optimize");
   }
 
@@ -921,8 +955,113 @@ export class Store {
     const setting = this.db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)");
     for (const [key, value] of Object.entries(defaults)) setting.run(key, value);
     const count = this.one<{ count: number }>("SELECT COUNT(*) AS count FROM flows")?.count ?? 0;
-    if (count === 0) this.createFlow(DEFAULT_COSTURA_FLOW);
+    if (count === 0) {
+      this.createFlow({
+        ...DEFAULT_COSTURA_FLOW,
+        payment: legacyPaymentFromEnvironment(),
+      });
+    }
     else this.upgradeLegacyDefaultPaymentCopy();
+  }
+
+  private migrateLegacyFlowPayments(): void {
+    const rows = this.all<{ id: string; definition_json: string }>(
+      "SELECT id, definition_json FROM flow_versions",
+    );
+    const legacyPayment = legacyPaymentFromEnvironment();
+    const updates: Array<{ id: string; definition: FlowDefinition }> = [];
+
+    for (const row of rows) {
+      const stored = this.parseStoredFlowDefinition(row.definition_json);
+      if (this.hasCurrentEncryptedPayment(stored.payment)) continue;
+      const hasStoredPayment = stored.payment !== undefined && stored.payment !== null;
+      const payment = hasStoredPayment
+        ? this.deserializePaymentProfile(stored.payment)
+        : legacyPayment;
+      updates.push({
+        id: row.id,
+        definition: withFlowDefaults({ ...stored, payment } as FlowDefinition),
+      });
+    }
+
+    if (updates.length === 0) return;
+    const update = this.db.prepare(
+      "UPDATE flow_versions SET definition_json = ? WHERE id = ?",
+    );
+    const migrate = this.db.transaction(() => {
+      for (const item of updates) {
+        update.run(this.serializeFlowDefinition(item.definition), item.id);
+      }
+    });
+    migrate();
+    this.event("flow.payment_storage_migrated", {
+      storageVersion: 1,
+      versions: updates.length,
+    });
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  }
+
+  private serializeFlowDefinition(definition: FlowDefinition): string {
+    const normalized = withFlowDefaults(definition);
+    const payment = normalizeFlowPayment(normalized.payment);
+    const encryptedPayment = Object.fromEntries(
+      PAYMENT_FIELDS.map((field) => [
+        field,
+        `${PAYMENT_STORAGE_PREFIX}${this.privacy.encrypt(payment[field])}`,
+      ]),
+    );
+    return JSON.stringify({ ...normalized, payment: encryptedPayment });
+  }
+
+  private deserializeFlowDefinition(serialized: string): FlowDefinition {
+    const stored = this.parseStoredFlowDefinition(serialized);
+    return withFlowDefaults({
+      ...stored,
+      payment: this.deserializePaymentProfile(stored.payment),
+    } as FlowDefinition);
+  }
+
+  private parseStoredFlowDefinition(serialized: string): StoredFlowDefinition {
+    const parsed = JSON.parse(serialized) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Stored flow definition is invalid");
+    }
+    return parsed as StoredFlowDefinition;
+  }
+
+  private deserializePaymentProfile(
+    stored: StoredPaymentProfile | undefined,
+  ): FlowPaymentProfile {
+    return normalizeFlowPayment({
+      bank: this.deserializePaymentField(stored?.bank),
+      holder: this.deserializePaymentField(stored?.holder),
+      clabe: this.deserializePaymentField(stored?.clabe),
+      destinationLast4: this.deserializePaymentField(stored?.destinationLast4),
+    });
+  }
+
+  private deserializePaymentField(value: unknown): string {
+    const stored = typeof value === "string" ? value : "";
+    if (stored.startsWith(PAYMENT_STORAGE_PREFIX)) {
+      return this.privacy.decrypt(stored.slice(PAYMENT_STORAGE_PREFIX.length));
+    }
+    if (stored.startsWith(PAYMENT_STORAGE_NAMESPACE)) {
+      throw new Error("Unsupported encrypted payment storage version");
+    }
+    return stored;
+  }
+
+  private hasCurrentEncryptedPayment(
+    stored: StoredPaymentProfile | undefined,
+  ): boolean {
+    return Boolean(
+      stored &&
+        PAYMENT_FIELDS.every(
+          (field) =>
+            typeof stored[field] === "string" &&
+            stored[field].startsWith(PAYMENT_STORAGE_PREFIX),
+        ),
+    );
   }
 
   private upgradeLegacyDefaultPaymentCopy(): void {

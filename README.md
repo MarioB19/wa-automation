@@ -10,7 +10,7 @@ vendedor con IA, análisis de comprobantes y control humano.
 - Inbox, timeline, handoff humano y respuestas manuales.
 - Outbox con vista previa, aprobación, cancelación e idempotencia.
 - Constructor reusable de activadores, mensajes, tiempos y archivos.
-- Entrega exacta 5/5 e instrucciones bancarias mediante secretos.
+- Entrega exacta 5/5 e instrucciones bancarias cifradas por flujo.
 - Remarketing a las 2 y 23 horas; no existe seguimiento a 48 horas.
 - Vendedor OpenAI limitado por la base de conocimiento de cada flujo.
 - Análisis visual de comprobantes con salida estructurada.
@@ -51,9 +51,11 @@ La integración usa Responses API y salidas estructuradas.
   `RECONCILED`.
 
 La clave se configura exclusivamente como `OPENAI_API_KEY` dentro de `.env` o
-del gestor de secretos del servidor. Los valores `.env` están ignorados por Git.
-Una clave recortada o placeholder se reporta como no configurada; para validar
-el vendedor hay que observar un evento `ai.seller.completed`, no sólo el healthcheck.
+del gestor de secretos del servidor. A diferencia de los datos de cobro, la
+clave de OpenAI sí permanece en el entorno. Los valores `.env` están ignorados
+por Git. Una clave recortada o placeholder se reporta como no configurada; para
+validar el vendedor hay que observar un evento `ai.seller.completed`, no sólo
+el healthcheck.
 
 ## Arranque local
 
@@ -83,6 +85,18 @@ Los modelos predeterminados son `gpt-5-nano`, configurables también mediante
 `OPENAI_SELLER_MODEL` y `OPENAI_RECEIPT_MODEL`. El sistema evita IA para reglas
 obvias, usa visión en detalle bajo y limita a 8 llamadas del vendedor por
 contacto/hora. Un caso incierto pasa a revisión humana sin una segunda llamada.
+
+## Configurar cobro por flujo
+
+En **Flujos → Cobro** se definen banco, titular y CLABE de cada flujo. Estos
+datos ya no se configuran con variables `PAYMENT_BANK`, `PAYMENT_HOLDER`,
+`PAYMENT_CLABE` ni `PAYMENT_DESTINATION_LAST4`. La información se guarda cifrada
+con la llave local del volumen persistente y la terminación se deriva
+automáticamente de los últimos cuatro dígitos de la CLABE.
+
+El mensaje de instrucciones conserva `{{BANK}}`, `{{HOLDER}}` y `{{CLABE}}`;
+los valores se resuelven desde el perfil de cobro del flujo al preparar el
+envío. La CLABE completa no se devuelve al dashboard después de guardarla.
 
 ## Cobertura de contactos
 

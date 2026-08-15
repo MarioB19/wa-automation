@@ -39,16 +39,18 @@ export interface ConversationMessage {
   body: string;
 }
 
+export type AiFlowContext = Pick<FlowDefinition, "product" | "ai">;
+
 export interface AiProvider {
   status(): AiRuntimeStatus;
   answerSeller(input: {
-    flow: FlowDefinition;
+    flow: AiFlowContext;
     state: Conversation["state"];
     message: string;
     history: ConversationMessage[];
   }): Promise<SellerDecision>;
   analyzeReceipt(input: {
-    flow: FlowDefinition;
+    flow: AiFlowContext;
     path: string;
     mimeType: string;
   }): Promise<ReceiptAnalysis>;
@@ -75,7 +77,7 @@ export class OpenAIService implements AiProvider {
   }
 
   async answerSeller(input: {
-    flow: FlowDefinition;
+    flow: AiFlowContext;
     state: Conversation["state"];
     message: string;
     history: ConversationMessage[];
@@ -115,7 +117,7 @@ export class OpenAIService implements AiProvider {
   }
 
   async analyzeReceipt(input: {
-    flow: FlowDefinition;
+    flow: AiFlowContext;
     path: string;
     mimeType: string;
   }): Promise<ReceiptAnalysis> {
@@ -166,7 +168,7 @@ export class OpenAIService implements AiProvider {
   }
 }
 
-export function flowAi(flow: FlowDefinition): NonNullable<FlowDefinition["ai"]> {
+export function flowAi(flow: AiFlowContext): NonNullable<FlowDefinition["ai"]> {
   return {
     sellerEnabled: flow.ai?.sellerEnabled ?? true,
     sellerModel: flow.ai?.sellerModel ?? process.env.OPENAI_SELLER_MODEL ?? "gpt-5-nano",
@@ -180,7 +182,7 @@ export function flowAi(flow: FlowDefinition): NonNullable<FlowDefinition["ai"]> 
   };
 }
 
-function sellerSystemPrompt(flow: FlowDefinition, state: Conversation["state"]): string {
+function sellerSystemPrompt(flow: AiFlowContext, state: Conversation["state"]): string {
   const ai = flowAi(flow);
   return `${ai.sellerInstructions}
 
@@ -198,6 +200,13 @@ Reglas obligatorias:
 - Si falta información, clasifica needs_human y deja reply en null.
 - Para preguntas respondibles, clasifica product_question o payment_question y redacta reply.
 - Si el cliente rechaza, clasifica negative. Para mensajes ambiguos, clasifica unknown.`;
+}
+
+export function aiFlowContext(flow: FlowDefinition): AiFlowContext {
+  return {
+    product: flow.product,
+    ...(flow.ai ? { ai: structuredClone(flow.ai) } : {}),
+  };
 }
 
 function formatHistory(messages: ConversationMessage[]): string {

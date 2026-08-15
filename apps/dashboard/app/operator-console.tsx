@@ -93,6 +93,17 @@ interface FlowAsset {
   filename?: string;
 }
 
+interface FlowPaymentEditor {
+  bank: string;
+  holder: string;
+  /** Replacement-only input. A saved CLABE is never returned by the API. */
+  clabe: string;
+  destinationLast4: string;
+  clabeConfigured: boolean;
+  /** Transitional alias accepted while legacy flow payloads are upgraded. */
+  clabeLast4?: string;
+}
+
 interface FlowDefinition {
   schemaVersion: 1;
   name: string;
@@ -109,6 +120,7 @@ interface FlowDefinition {
     postReceipt: FlowAsset[];
   };
   timing: { paymentDelayMinutes: number; remarketing1Hours: number; remarketing2Hours: number };
+  payment: FlowPaymentEditor;
   receipt: { approvalConfidence: number };
   ai?: {
     sellerEnabled: boolean;
@@ -143,6 +155,12 @@ interface Bootstrap {
   outbox: OutboxItem[];
   readiness: DeploymentReadiness;
 }
+
+type Mutate = (
+  path: string,
+  options?: RequestInit,
+  message?: string,
+) => Promise<boolean>;
 
 const EMPTY: Bootstrap = {
   summary: { conversations: 0, awaiting: 0, outboxDrafts: 0, humanControl: 0, reconciled: 0 },
@@ -204,13 +222,15 @@ export function OperatorConsole() {
     window.setTimeout(() => setToast(null), 3200);
   }
 
-  async function mutate(path: string, options?: RequestInit, message?: string) {
+  async function mutate(path: string, options?: RequestInit, message?: string): Promise<boolean> {
     try {
       await api(path, options);
       if (message) show(message);
       await refresh();
+      return true;
     } catch (error) {
       show(error instanceof Error ? error.message : "No se pudo completar");
+      return false;
     }
   }
 
@@ -252,7 +272,7 @@ export function OperatorConsole() {
 }
 
 function Nav({ active, icon, label, count, onClick }: { active: boolean; icon: string; label: string; count?: number; onClick: () => void }) {
-  return <button className={`nav-item ${active ? "active" : ""}`} onClick={onClick}><span className="nav-icon">{icon}</span><span>{label}</span>{count !== undefined && <em>{count}</em>}</button>;
+  return <button aria-label={label} className={`nav-item ${active ? "active" : ""}`} onClick={onClick}><span className="nav-icon">{icon}</span><span>{label}</span>{count !== undefined && <em>{count}</em>}</button>;
 }
 
 function Header({ tab, data, onRefresh }: { tab: Tab; data: Bootstrap; onRefresh: () => void }) {
@@ -260,13 +280,13 @@ function Header({ tab, data, onRefresh }: { tab: Tab; data: Bootstrap; onRefresh
     operations: ["Centro de operaciones", "El estado real del sistema, en una sola vista."],
     inbox: ["Conversaciones", "Mensajes, estado y control humano."],
     outbox: ["Bandeja de salida", "Revisa exactamente qué saldrá antes de enviarlo."],
-    flows: ["Constructor de flujos", "Copy, activadores, archivos y tiempos versionados."],
+    flows: ["Constructor de flujos", "Copy, cobro, activadores, archivos y tiempos versionados."],
     settings: ["Configuración y seguridad", "Sesión, cobertura de contactos y límites de operación."],
   };
   return <header className="topbar"><div><p className="eyebrow">Vibe Conversa · Sales OS</p><h1>{titles[tab][0]}</h1><p>{titles[tab][1]}</p></div><div className="top-actions"><span className={`ai-status ${data.ai.configured ? "ready" : "idle"}`}><i />{data.ai.configured ? "OpenAI activo" : "Configura OpenAI"}</span><StatusPill status={data.session.status} label={data.session.provider === "simulator" ? "Simulador" : "WhatsApp"} /><button className="icon-button" aria-label="Actualizar" onClick={onRefresh}>↻</button></div></header>;
 }
 
-function Operations({ data, mutate, show }: { data: Bootstrap; mutate: (path: string, options?: RequestInit, message?: string) => Promise<void>; show: (message: string) => void }) {
+function Operations({ data, mutate, show }: { data: Bootstrap; mutate: Mutate; show: (message: string) => void }) {
   const [testMessage, setTestMessage] = useState("Quiero información de costura");
   const [testContact, setTestContact] = useState("");
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
@@ -334,7 +354,7 @@ function Metric({ label, value, hint, accent }: { label: string; value: number; 
 function PanelTitle({ kicker, title, badge }: { kicker: string; title: string; badge?: React.ReactNode }) { return <div className="panel-title"><div><p className="eyebrow">{kicker}</p><h2>{title}</h2></div>{badge}</div>; }
 function Guard({ title, description, active, warning, onClick }: { title: string; description: string; active: boolean; warning?: boolean; onClick: () => void }) { return <button className={`guard ${active ? "active" : ""} ${warning ? "warning" : ""}`} onClick={onClick}><span className="radio">{active ? "●" : "○"}</span><span><strong>{title}</strong><small>{description}</small></span></button>; }
 
-function Inbox({ data, selected, select, mutate }: { data: Bootstrap; selected: string | null; select: (id: string) => void; mutate: (path: string, options?: RequestInit, message?: string) => Promise<void> }) {
+function Inbox({ data, selected, select, mutate }: { data: Bootstrap; selected: string | null; select: (id: string) => void; mutate: Mutate }) {
   const [detail, setDetail] = useState<any>(null);
   const [manual, setManual] = useState("");
   useEffect(() => { if (selected) api(`/api/conversations/${selected}`).then(setDetail).catch(() => setDetail(null)); }, [selected, data]);
@@ -352,7 +372,7 @@ function Inbox({ data, selected, select, mutate }: { data: Bootstrap; selected: 
   </div>;
 }
 
-function Outbox({ data, mutate }: { data: Bootstrap; mutate: (path: string, options?: RequestInit, message?: string) => Promise<void> }) {
+function Outbox({ data, mutate }: { data: Bootstrap; mutate: Mutate }) {
   const [filter, setFilter] = useState("draft");
   const items = data.outbox.filter((item) => filter === "all" || item.status === filter);
   return <div className="page-stack"><div className="filter-bar"><div className="segmented">{["draft", "approved", "sent", "failed", "all"].map((value) => <button key={value} className={filter === value ? "active" : ""} onClick={() => setFilter(value)}>{value === "draft" ? "Por revisar" : value === "approved" ? "Aprobados" : value === "sent" ? "Enviados" : value === "failed" ? "Con error" : "Todos"}</button>)}</div><p>{items.length} elementos</p></div>
@@ -360,26 +380,56 @@ function Outbox({ data, mutate }: { data: Bootstrap; mutate: (path: string, opti
   </div>;
 }
 
-function Flows({ data, selected, select, mutate, show }: { data: Bootstrap; selected: string | null; select: (id: string) => void; mutate: (path: string, options?: RequestInit, message?: string) => Promise<void>; show: (message: string) => void }) {
+function Flows({ data, selected, select, mutate, show }: { data: Bootstrap; selected: string | null; select: (id: string) => void; mutate: Mutate; show: (message: string) => void }) {
   const [definition, setDefinition] = useState<FlowDefinition | null>(null);
   const [version, setVersion] = useState(0);
   const [simulation, setSimulation] = useState<any>(null);
   const [section, setSection] = useState("identity");
-  useEffect(() => { if (selected) api<any>(`/api/flows/${selected}`).then((value) => { setDefinition(normalizeFlowDefinition(value.draft.definition)); setVersion(value.draft.version); }).catch(() => setDefinition(null)); }, [selected, data]);
+  const [loadedFlowId, setLoadedFlowId] = useState<string | null>(null);
   const flow = data.flows.find((item) => item.id === selected);
-  if (!flow || !definition) return <Empty title="Selecciona un flujo" text="El flujo inicial de Costura se crea automáticamente." />;
-  async function save() { await mutate(`/api/flows/${flow.id}`, jsonOptions("PUT", definition), "Borrador guardado"); }
-  async function publish() { if (!window.confirm("Publicar hará que las conversaciones nuevas usen esta versión. ¿Continuar?")) return; await save(); await mutate(`/api/flows/${flow.id}/publish`, jsonOptions("POST", {}), "Versión publicada"); }
+  const draftVersion = flow?.draftVersion ?? 0;
+  useEffect(() => {
+    let cancelled = false;
+    if (!selected) {
+      return () => { cancelled = true; };
+    }
+    api<any>(`/api/flows/${selected}`).then((value) => {
+      if (cancelled) return;
+      setDefinition(normalizeFlowDefinition(value.draft.definition));
+      setVersion(value.draft.version);
+      setLoadedFlowId(selected);
+      setSimulation(null);
+    }).catch(() => {
+      if (!cancelled) setDefinition(null);
+    });
+    return () => { cancelled = true; };
+  }, [selected, draftVersion]);
+  if (!flow || !definition || loadedFlowId !== selected) return <Empty title="Selecciona un flujo" text="El flujo inicial de Costura se crea automáticamente." />;
+  async function save(): Promise<boolean> {
+    const errors = paymentEditorErrors(definition.payment);
+    if (errors.length > 0) {
+      setSection("payment");
+      show(errors[0]!);
+      return false;
+    }
+    return mutate(`/api/flows/${flow.id}`, jsonOptions("PUT", definition), "Borrador guardado");
+  }
+  async function publish() {
+    if (!window.confirm("Publicar hará que las conversaciones nuevas usen esta versión. ¿Continuar?")) return;
+    if (!(await save())) return;
+    await mutate(`/api/flows/${flow.id}/publish`, jsonOptions("POST", {}), "Versión publicada");
+  }
   async function simulate() { try { setSimulation(await api(`/api/flows/${flow.id}/simulate`, jsonOptions("POST", {}))); } catch (error) { show(error instanceof Error ? error.message : "No se pudo simular"); } }
   return <div className="flow-layout">
-    <aside className="flow-list"><div className="list-head"><strong>Flujos</strong><button className="tiny-button" onClick={() => void mutate(`/api/flows/${flow.id}/clone`, jsonOptions("POST", {}), "Copia creada")}>＋</button></div>{data.flows.map((item) => <button key={item.id} className={`flow-row ${selected === item.id ? "active" : ""}`} onClick={() => select(item.id)}><span className="flow-symbol">⌘</span><span><strong>{item.name}</strong><small>v{item.activeVersion} publicada · v{item.draftVersion} borrador</small></span>{item.enabled && <i />}</button>)}</aside>
+    <aside className="flow-list"><div className="list-head"><strong>Flujos</strong><button aria-label="Clonar flujo seleccionado" className="tiny-button" onClick={() => void mutate(`/api/flows/${flow.id}/clone`, jsonOptions("POST", {}), "Copia creada")}>＋</button></div>{data.flows.map((item) => <button key={item.id} className={`flow-row ${selected === item.id ? "active" : ""}`} onClick={() => select(item.id)}><span className="flow-symbol">⌘</span><span><strong>{item.name}</strong><small>v{item.activeVersion} publicada · v{item.draftVersion} borrador</small></span>{item.enabled && <i />}</button>)}</aside>
     <section className="flow-editor"><div className="editor-head"><div><p className="eyebrow">Borrador v{version}</p><h2>{definition.name}</h2><p>Los cambios no afectan conversaciones hasta publicar.</p></div><div className="button-row"><button className="button ghost" onClick={() => void simulate()}>Previsualizar</button><button className="button secondary" onClick={() => void save()}>Guardar borrador</button><button className="button primary" onClick={() => void publish()}>Publicar versión</button></div></div>
-      <div className="editor-tabs">{[["identity", "General"], ["ai", "Inteligencia"], ["triggers", "Activadores"], ["messages", "Mensajes"], ["assets", "Archivos"], ["timing", "Tiempos"]].map(([id, label]) => <button key={id} className={section === id ? "active" : ""} onClick={() => setSection(id!)}>{label}</button>)}</div>
+      <div className="editor-tabs">{[["identity", "General"], ["ai", "Inteligencia"], ["triggers", "Activadores"], ["messages", "Mensajes"], ["payment", "Cobro"], ["assets", "Archivos"], ["timing", "Tiempos"]].map(([id, label]) => <button key={id} className={section === id ? "active" : ""} onClick={() => setSection(id!)}>{label}</button>)}</div>
       <div className="editor-body">
         {section === "identity" && <div className="form-grid"><Field label="Nombre"><input value={definition.name} onChange={(e) => setDefinition({ ...definition, name: e.target.value })} /></Field><Field label="Slug"><input value={definition.slug} onChange={(e) => setDefinition({ ...definition, slug: e.target.value.replace(/\s+/g, "-").toLowerCase() })} /></Field><Field label="Producto"><input value={definition.product} onChange={(e) => setDefinition({ ...definition, product: e.target.value })} /></Field><div className="toggle-line"><input aria-label="Flujo habilitado" type="checkbox" checked={definition.enabled} onChange={(e) => setDefinition({ ...definition, enabled: e.target.checked })} /><span><strong>Flujo habilitado</strong><small>Puede asignarse a conversaciones nuevas.</small></span></div><div className="toggle-line"><input aria-label="Flujo predeterminado" type="checkbox" checked={definition.isDefault} onChange={(e) => setDefinition({ ...definition, isDefault: e.target.checked })} /><span><strong>Flujo predeterminado</strong><small>Se usa cuando ningún activador coincide.</small></span></div></div>}
         {section === "ai" && <div className="editor-section"><SectionIntro title="Equipo de inteligencia" text="La IA responde y extrae datos; el motor del flujo conserva siempre la autoridad sobre estados, entregas y pagos." /><div className="ai-config-grid"><div className="ai-config-card"><div className="ai-config-head"><span>✦</span><div><strong>Vendedor conversacional</strong><small>Resuelve dudas sin saltar compuertas</small></div><input aria-label="Vendedor IA habilitado" type="checkbox" checked={definition.ai!.sellerEnabled} onChange={(event) => updateAi({ sellerEnabled: event.target.checked })} /></div><Field label="Modelo"><input value={definition.ai!.sellerModel} onChange={(event) => updateAi({ sellerModel: event.target.value })} /></Field><MessageField label="Personalidad e instrucciones" value={definition.ai!.sellerInstructions} onChange={(value) => updateAi({ sellerInstructions: value })} /><MessageField label="Base de conocimiento autorizada" value={definition.ai!.knowledgeBase} onChange={(value) => updateAi({ knowledgeBase: value })} /><NumberField label="Longitud máxima" value={definition.ai!.maxReplyCharacters} unit="caracteres" onChange={(value) => updateAi({ maxReplyCharacters: value })} /></div><div className="ai-config-card"><div className="ai-config-head"><span>◈</span><div><strong>Analista de comprobantes</strong><small>Extrae monto, banco, fecha y referencia</small></div><input aria-label="Analista IA habilitado" type="checkbox" checked={definition.ai!.receiptEnabled} onChange={(event) => updateAi({ receiptEnabled: event.target.checked })} /></div><Field label="Modelo multimodal"><input value={definition.ai!.receiptModel} onChange={(event) => updateAi({ receiptModel: event.target.value })} /></Field><NumberField label="Umbral de aprobación" value={definition.receipt.approvalConfidence} unit="confianza · 0 a 1" step={0.05} onChange={(value) => setDefinition({ ...definition, receipt: { approvalConfidence: value } })} /><div className="ai-boundary"><strong>Separación obligatoria</strong><p>“Aprobado” significa que el documento parece legible y coherente. La conciliación bancaria real sólo la haces tú.</p></div></div></div></div>}
         {section === "triggers" && <div className="editor-section"><SectionIntro title="Palabras de activación" text="Seleccionan el flujo; nunca permiten saltar G1, G2 o G3." /><div className="rules">{definition.activationRules.map((rule, index) => <div className="rule" key={rule.id}><input type="checkbox" checked={rule.enabled} onChange={(e) => updateRule(index, { enabled: e.target.checked })} /><select value={rule.mode} onChange={(e) => updateRule(index, { mode: e.target.value as ActivationRule["mode"] })}><option value="contains">Contiene</option><option value="exact">Es exactamente</option><option value="starts_with">Empieza con</option><option value="regex">Expresión regular</option></select><input value={rule.value} onChange={(e) => updateRule(index, { value: e.target.value })} placeholder="Palabra o frase" /><button className="tiny-button danger-text" onClick={() => setDefinition({ ...definition, activationRules: definition.activationRules.filter((_, i) => i !== index) })}>×</button></div>)}</div><button className="button secondary" onClick={() => setDefinition({ ...definition, activationRules: [...definition.activationRules, { id: crypto.randomUUID(), mode: "contains", value: "", enabled: true }] })}>＋ Agregar activador</button></div>}
-        {section === "messages" && <div className="editor-section"><SectionIntro title="Mensajes del flujo" text="El preview muestra exactamente lo que entrará a la bandeja de salida." /><MessageField label="G1 · Primera pregunta" value={definition.copy.gate1} onChange={(v) => updateCopy("gate1", v)} /><MessageField label="G2 · Explicación" value={definition.copy.gate2} onChange={(v) => updateCopy("gate2", v)} /><MessageField label="G3 · Acuerdo" value={definition.copy.gate3} onChange={(v) => updateCopy("gate3", v)} /><MessageField label="Instrucciones bancarias" value={definition.copy.paymentInstructions} onChange={(v) => updateCopy("paymentInstructions", v)} hint="Puedes usar variables como {{CLABE}}; el valor real se lee del entorno y nunca aparece en el dashboard." /><div className="form-split"><MessageField label="RM1 · 2 horas" value={definition.copy.remarketing1} onChange={(v) => updateCopy("remarketing1", v)} /><MessageField label="RM2 · 23 horas · cierre" value={definition.copy.remarketing2} onChange={(v) => updateCopy("remarketing2", v)} /></div><MessageField label="Comprobante aprobado" value={definition.copy.postReceiptSuccess} onChange={(v) => updateCopy("postReceiptSuccess", v)} /></div>}
+        {section === "messages" && <div className="editor-section"><SectionIntro title="Mensajes del flujo" text="El preview muestra exactamente lo que entrará a la bandeja de salida." /><MessageField label="G1 · Primera pregunta" value={definition.copy.gate1} onChange={(v) => updateCopy("gate1", v)} /><MessageField label="G2 · Explicación" value={definition.copy.gate2} onChange={(v) => updateCopy("gate2", v)} /><MessageField label="G3 · Acuerdo" value={definition.copy.gate3} onChange={(v) => updateCopy("gate3", v)} /><MessageField label="Instrucciones bancarias" value={definition.copy.paymentInstructions} onChange={(v) => updateCopy("paymentInstructions", v)} hint="Usa {{BANK}}, {{HOLDER}} y {{CLABE}}. Sus valores se configuran en Cobro para este flujo; la CLABE completa nunca se muestra en el dashboard." /><div className="form-split"><MessageField label="RM1 · 2 horas" value={definition.copy.remarketing1} onChange={(v) => updateCopy("remarketing1", v)} /><MessageField label="RM2 · 23 horas · cierre" value={definition.copy.remarketing2} onChange={(v) => updateCopy("remarketing2", v)} /></div><MessageField label="Comprobante aprobado" value={definition.copy.postReceiptSuccess} onChange={(v) => updateCopy("postReceiptSuccess", v)} /></div>}
+        {section === "payment" && <PaymentEditor key={`${flow.id}:${version}`} value={definition.payment} template={definition.copy.paymentInstructions} onChange={(payment) => setDefinition({ ...definition, payment })} />}
         {section === "assets" && <div className="editor-section"><SectionIntro title="Archivos y audios" text="Los archivos se copian con permisos privados al directorio local de datos, fuera de Git." /><AssetGroup title="Después de G1" assets={definition.assets.afterGate1} update={(assets) => updateAssets("afterGate1", assets)} show={show} /><AssetGroup title="Después de G2" assets={definition.assets.afterGate2} update={(assets) => updateAssets("afterGate2", assets)} show={show} /><AssetGroup title="Entrega principal · exactamente 5" assets={definition.assets.deliveryBundle} update={(assets) => updateAssets("deliveryBundle", assets)} show={show} /></div>}
         {section === "timing" && <div className="editor-section"><SectionIntro title="Tiempos del acuerdo" text="RM1 y RM2 se calculan desde el momento real en que salen las instrucciones, no desde que se crea el borrador." /><div className="timing-grid"><NumberField label="Instrucciones" value={definition.timing.paymentDelayMinutes} unit="min después de 5/5" onChange={(value) => updateTiming("paymentDelayMinutes", value)} /><NumberField label="Remarketing 1" value={definition.timing.remarketing1Hours} unit="horas" onChange={(value) => updateTiming("remarketing1Hours", value)} /><NumberField label="Remarketing 2" value={definition.timing.remarketing2Hours} unit="horas · final" onChange={(value) => updateTiming("remarketing2Hours", value)} /><NumberField label="Confianza comprobante" value={definition.receipt.approvalConfidence} unit="0 a 1" step={0.05} onChange={(value) => setDefinition({ ...definition, receipt: { approvalConfidence: value } })} /></div><div className="timeline-visual"><span style={{ left: "0%" }}>Entrega</span><i style={{ left: "4%" }} /><span style={{ left: "8%" }}>+{definition.timing.paymentDelayMinutes}m<br />Instrucciones</span><i style={{ left: "26%" }} /><span style={{ left: "30%" }}>+{definition.timing.remarketing1Hours}h<br />RM1</span><i style={{ left: "84%" }} /><span style={{ left: "88%" }}>+{definition.timing.remarketing2Hours}h<br />RM2 final</span></div></div>}
       </div>
@@ -394,12 +444,87 @@ function Flows({ data, selected, select, mutate, show }: { data: Bootstrap; sele
   function updateAi(patch: Partial<NonNullable<FlowDefinition["ai"]>>) { setDefinition({ ...definition!, ai: { ...definition!.ai!, ...patch } }); }
 }
 
+function PaymentEditor({ value, template, onChange }: { value: FlowPaymentEditor; template: string; onChange: (value: FlowPaymentEditor) => void }) {
+  const [showClabe, setShowClabe] = useState(false);
+  const [savedLast4] = useState(value.destinationLast4);
+  const replacement = digitsOnly(value.clabe).slice(0, 18);
+  const replacementValid = replacement.length === 18 && isValidClabe(replacement);
+  const activeLast4 = replacement.length >= 4 ? replacement.slice(-4) : value.destinationLast4;
+  const hasStoredClabe = value.clabeConfigured && !replacement;
+  const configured = value.bank.trim().length >= 2 && value.holder.trim().length >= 3 &&
+    (replacementValid || (hasStoredClabe && activeLast4.length === 4));
+  const errors = paymentEditorErrors(value);
+
+  function updateClabe(raw: string) {
+    const clabe = digitsOnly(raw).slice(0, 18);
+    onChange({
+      ...value,
+      clabe,
+      clabeConfigured: clabe ? true : value.clabeConfigured,
+      destinationLast4: clabe.length >= 4
+        ? clabe.slice(-4)
+        : value.clabeConfigured
+          ? savedLast4
+          : "",
+    });
+  }
+
+  function clearClabe() {
+    if (!window.confirm("¿Quitar la CLABE de este borrador? El cambio sólo se aplicará cuando guardes y publiques.")) return;
+    setShowClabe(false);
+    onChange({ ...value, clabe: "", destinationLast4: "", clabeConfigured: false });
+  }
+
+  return <div className="editor-section payment-editor">
+    <SectionIntro title="Cuenta para recibir transferencias" text="Estos datos pertenecen únicamente a este flujo y se insertan en el mensaje bancario cuando corresponde." />
+    <div className={`payment-status ${configured ? "ready" : "pending"}`}>
+      <span>{configured ? "✓" : "!"}</span>
+      <div><strong>{configured ? "Configurada" : "Configuración pendiente"}</strong><small>{configured ? `Banco y destino listos · termina en ${activeLast4}` : "Completa banco, titular y una CLABE válida antes de operar este flujo."}</small></div>
+    </div>
+    <div className="payment-grid">
+      <Field label="Banco">
+        <input value={value.bank} maxLength={80} autoComplete="off" placeholder="Ej. BBVA" onChange={(event) => onChange({ ...value, bank: event.target.value })} />
+      </Field>
+      <Field label="Titular de la cuenta">
+        <input value={value.holder} maxLength={120} autoComplete="off" placeholder="Nombre completo" onChange={(event) => onChange({ ...value, holder: event.target.value })} />
+      </Field>
+      <label className="field payment-clabe-field">
+        <span>CLABE interbancaria</span>
+        <div className="secret-field">
+          <input
+            aria-label="CLABE de reemplazo"
+            type={showClabe ? "text" : "password"}
+            inputMode="numeric"
+            autoComplete="off"
+            spellCheck={false}
+            maxLength={18}
+            value={replacement}
+            placeholder={hasStoredClabe ? `Guardada · termina en ${activeLast4}` : "18 dígitos"}
+            onChange={(event) => updateClabe(event.target.value)}
+          />
+          <button type="button" className="tiny-button secret-toggle" aria-label={showClabe ? "Ocultar CLABE" : "Mostrar CLABE"} onClick={() => setShowClabe((visible) => !visible)}>{showClabe ? "Ocultar" : "Mostrar"}</button>
+        </div>
+        <small>{hasStoredClabe ? "Deja el campo vacío para conservarla o escribe los 18 dígitos para reemplazarla." : replacement ? `${replacement.length}/18 dígitos capturados.` : "La CLABE completa se guarda cifrada y no vuelve a mostrarse."}</small>
+      </label>
+      <div className="payment-destination">
+        <span>Destino que validará la IA</span>
+        <strong>{activeLast4.length === 4 ? maskedClabe(activeLast4) : "Sin configurar"}</strong>
+        <small>La terminación se deriva automáticamente; no se captura por separado.</small>
+      </div>
+    </div>
+    {(value.clabeConfigured || replacement) && <div className="payment-actions"><button type="button" className="button ghost danger-text" onClick={clearClabe}>Quitar CLABE del flujo</button></div>}
+    {errors.length > 0 && <div className="payment-errors" role="alert">{errors.map((error) => <div className="inline-error" key={error}>{error}</div>)}</div>}
+    <div className="payment-preview"><span>Vista previa segura</span><p>{renderPaymentPreview(template, value)}</p></div>
+    <div className="version-notice"><strong>Configuración versionada</strong><p>Guardar crea un borrador. Al publicar, sólo las conversaciones nuevas usarán esta cuenta; las conversaciones ya iniciadas conservan la versión con la que comenzaron.</p></div>
+  </div>;
+}
+
 function AssetGroup({ title, assets, update, show }: { title: string; assets: FlowAsset[]; update: (assets: FlowAsset[]) => void; show: (message: string) => void }) {
   async function upload(index: number, file: File) { try { const result = await fetch(`${API}/api/assets`, { method: "POST", headers: { "x-filename": file.name, "x-asset-kind": assets[index]!.kind }, body: file }); if (!result.ok) throw new Error("No se pudo cargar"); const payload = await result.json(); const next = [...assets]; next[index] = { ...next[index]!, path: payload.path, filename: payload.filename }; update(next); show(`${file.name} cargado`); } catch { show("No se pudo cargar el archivo"); } }
   return <div className="asset-group"><h3>{title}</h3>{assets.map((asset, index) => <div className={`asset-row ${asset.path ? "ready" : "missing"}`} key={asset.id}><span className="asset-icon">{asset.kind === "audio" ? "♫" : asset.kind === "image" ? "▧" : "▤"}</span><div><strong>{asset.label}</strong><small>{asset.filename ?? (asset.path ? "Configurado" : "Falta archivo")}</small></div><label className="button ghost file-button">{asset.path ? "Reemplazar" : "Cargar"}<input type="file" accept={asset.kind === "audio" ? "audio/*" : asset.kind === "image" ? "image/*" : ".pdf,application/pdf"} onChange={(e) => { const file = e.target.files?.[0]; if (file) void upload(index, file); }} /></label></div>)}</div>;
 }
 
-function SettingsPanel({ data, mutate }: { data: Bootstrap; mutate: (path: string, options?: RequestInit, message?: string) => Promise<void> }) {
+function SettingsPanel({ data, mutate }: { data: Bootstrap; mutate: Mutate }) {
   const [phone, setPhone] = useState("");
   const [label, setLabel] = useState("Mi teléfono QA");
   const [sessionId, setSessionId] = useState(data.settings.sessionId);
@@ -425,7 +550,7 @@ function sessionDescription(session: Session) { if (session.status === "ready") 
 function humanStatus(status: string) { const map: Record<string, string> = { idle: "Sin conectar", starting: "Iniciando", qr: "Esperando QR", ready: "Listo", disconnected: "Desconectado", error: "Error", draft: "Por revisar", approved: "Aprobado", sent: "Enviado", failed: "Error", cancelled: "Cancelado" }; return map[status] ?? status; }
 function humanState(state: string) { return state.replaceAll("_", " ").toLocaleLowerCase("es-MX").replace(/^./, (letter) => letter.toUpperCase()); }
 function kindLabel(kind: string) { const map: Record<string, string> = { text: "Texto", media: "Archivo", bundle: "Entrega 5/5", payment_instructions: "Cobro" }; return map[kind] ?? kind; }
-function previewPayload(payload: Record<string, any>) { if (payload.body) return payload.body; if (payload.bodyTemplate) return payload.bodyTemplate.replace(/{{[A-Z0-9_]+}}/g, "••••"); if (payload.label) return payload.label; if (payload.asset?.label) return payload.asset.label; return "Contenido preparado"; }
+function previewPayload(payload: Record<string, any>) { if (payload.body) return payload.body; if (payload.previewBody) return payload.previewBody; if (payload.bodyTemplate) return payload.bodyTemplate.replace(/{{[A-Z0-9_]+}}/g, "••••"); if (payload.label) return payload.label; if (payload.asset?.label) return payload.asset.label; return "Contenido preparado"; }
 function relativeTime(timestamp: number) { const diff = Date.now() - timestamp; if (diff < 60_000) return "ahora"; if (diff < 3_600_000) return `hace ${Math.floor(diff / 60_000)}m`; if (diff < 86_400_000) return `hace ${Math.floor(diff / 3_600_000)}h`; return new Intl.DateTimeFormat("es-MX", { day: "numeric", month: "short" }).format(timestamp); }
 function formatTime(timestamp: number) { return new Intl.DateTimeFormat("es-MX", { hour: "2-digit", minute: "2-digit" }).format(timestamp); }
 function formatDateTime(timestamp: number) { return new Intl.DateTimeFormat("es-MX", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }).format(timestamp); }
@@ -433,8 +558,20 @@ function jsonOptions(method: string, body: unknown): RequestInit { return { meth
 async function api<T = any>(path: string, options?: RequestInit): Promise<T> { const response = await fetch(`${API}${path}`, { ...options, cache: "no-store" }); const payload = await response.json().catch(() => ({})); if (!response.ok) throw new Error(payload.error ?? `Error ${response.status}`); return payload as T; }
 
 function normalizeFlowDefinition(value: FlowDefinition): FlowDefinition {
+  const legacyPayment = (value as FlowDefinition & { payment?: Partial<FlowPaymentEditor> }).payment ?? {};
+  const legacyClabe = digitsOnly(legacyPayment.clabe ?? "").slice(0, 18);
+  const destinationLast4 = digitsOnly(
+    legacyPayment.destinationLast4 ?? legacyPayment.clabeLast4 ?? legacyClabe.slice(-4),
+  ).slice(-4);
   return {
     ...value,
+    payment: {
+      bank: String(legacyPayment.bank ?? ""),
+      holder: String(legacyPayment.holder ?? ""),
+      clabe: "",
+      destinationLast4,
+      clabeConfigured: legacyPayment.clabeConfigured ?? (legacyClabe.length === 18 || destinationLast4.length === 4),
+    },
     ai: {
       sellerEnabled: value.ai?.sellerEnabled ?? true,
       sellerModel: value.ai?.sellerModel ?? "gpt-5-nano",
@@ -445,4 +582,54 @@ function normalizeFlowDefinition(value: FlowDefinition): FlowDefinition {
       receiptModel: value.ai?.receiptModel ?? "gpt-5-nano",
     },
   };
+}
+
+function digitsOnly(value: string): string {
+  return value.replace(/\D/g, "");
+}
+
+function isValidClabe(value: string): boolean {
+  const clabe = digitsOnly(value);
+  if (clabe.length !== 18) return false;
+  const weights = [3, 7, 1] as const;
+  const sum = clabe
+    .slice(0, 17)
+    .split("")
+    .reduce((total, digit, index) => total + (Number(digit) * weights[index % 3]!) % 10, 0);
+  return (10 - (sum % 10)) % 10 === Number(clabe[17]);
+}
+
+function paymentEditorErrors(payment: FlowPaymentEditor): string[] {
+  const errors: string[] = [];
+  const bank = payment.bank.trim();
+  const holder = payment.holder.trim();
+  const replacement = digitsOnly(payment.clabe);
+  if (bank && (bank.length < 2 || bank.length > 80)) errors.push("El banco debe tener entre 2 y 80 caracteres.");
+  if (holder && (holder.length < 3 || holder.length > 120)) errors.push("El titular debe tener entre 3 y 120 caracteres.");
+  if (containsControlCharacters(payment.bank + payment.holder)) errors.push("Banco y titular no pueden contener saltos de línea.");
+  if (replacement && !isValidClabe(replacement)) errors.push("La CLABE de reemplazo debe tener 18 dígitos y un dígito verificador válido.");
+  return errors;
+}
+
+function maskedClabe(last4: string): string {
+  return `•••• •••• •••• ••${last4}`;
+}
+
+function containsControlCharacters(value: string): boolean {
+  return Array.from(value).some((character) => {
+    const code = character.charCodeAt(0);
+    return code < 32 || code === 127;
+  });
+}
+
+function renderPaymentPreview(template: string, payment: FlowPaymentEditor): string {
+  const replacement = digitsOnly(payment.clabe);
+  const last4 = replacement.length >= 4 ? replacement.slice(-4) : payment.destinationLast4;
+  const values: Record<string, string> = {
+    BANK: payment.bank.trim() || "[Banco]",
+    HOLDER: payment.holder.trim() || "[Titular]",
+    CLABE: last4.length === 4 ? maskedClabe(last4) : "[CLABE]",
+    DESTINATION_LAST4: last4.length === 4 ? last4 : "[Terminación]",
+  };
+  return template.replace(/{{([A-Z0-9_]+)}}/g, (placeholder, name: string) => values[name] ?? placeholder);
 }

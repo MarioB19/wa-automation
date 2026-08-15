@@ -7,6 +7,15 @@ import { Orchestrator } from "./orchestrator.js";
 import { buildDeploymentReadiness } from "./readiness.js";
 import { Store } from "./store.js";
 import type { ApiEvent, FlowDefinition } from "./types.js";
+import { withFlowDefaults } from "./default-flow.js";
+import {
+  containsRawClabe,
+  isCompletePaymentProfile,
+  mergePaymentEditorInput,
+  paymentEditorView,
+  paymentTemplateValidationErrors,
+  paymentValidationErrors,
+} from "./payment-profile.js";
 import { SessionManager } from "../../worker/src/session-manager.js";
 
 try {
@@ -210,15 +219,16 @@ const server = createServer(async (request, response) => {
     }
 
     if (request.method === "GET" && path === "/api/flows") {
-      return json(
-        response,
-        200,
-        store.listFlows().map((flow) => ({ ...flow, draft: store.getFlow(flow.id, "draft") })),
-      );
+      return json(response, 200, store.listFlows());
     }
 
     if (request.method === "POST" && path === "/api/flows") {
-      const definition = validateFlow(await readJson(request));
+      let definition: FlowDefinition;
+      try {
+        definition = validateFlow(await readJson(request));
+      } catch (error) {
+        return json(response, 400, { error: safeError(error) });
+      }
       const id = store.createFlow(definition);
       notify("flow.updated", { id });
       return json(response, 201, { id });
@@ -228,17 +238,40 @@ const server = createServer(async (request, response) => {
     if (flowMatch && request.method === "GET") {
       const draft = store.getFlow(flowMatch[1]!, "draft");
       const active = store.getFlow(flowMatch[1]!, "active");
-      return draft ? json(response, 200, { draft, active }) : json(response, 404, { error: "Not found" });
+      return draft
+        ? json(response, 200, {
+            draft: flowVersionEditorView(draft),
+            active: active ? flowVersionEditorView(active) : null,
+          })
+        : json(response, 404, { error: "Not found" });
     }
     if (flowMatch && request.method === "PUT") {
-      const definition = validateFlow(await readJson(request));
+      const current = store.getFlow(flowMatch[1]!, "draft");
+      if (!current) return json(response, 404, { error: "Not found" });
+      let definition: FlowDefinition;
+      try {
+        definition = validateFlow(await readJson(request), current.definition);
+      } catch (error) {
+        return json(response, 400, { error: safeError(error) });
+      }
       const version = store.saveFlowDraft(flowMatch[1]!, definition);
       notify("flow.updated", { id: flowMatch[1], version });
-      return json(response, 200, { version, draft: store.getFlow(flowMatch[1]!, "draft") });
+      const draft = store.getFlow(flowMatch[1]!, "draft");
+      return json(response, 200, {
+        version,
+        draft: draft ? flowVersionEditorView(draft) : null,
+      });
     }
 
     const publishMatch = path.match(/^\/api\/flows\/([^/]+)\/publish$/);
     if (publishMatch && request.method === "POST") {
+      const draft = store.getFlow(publishMatch[1]!, "draft");
+      if (!draft) return json(response, 404, { error: "Not found" });
+      try {
+        assertFlowPublishable(draft.definition);
+      } catch (error) {
+        return json(response, 400, { error: safeError(error) });
+      }
       const version = store.publishFlow(publishMatch[1]!);
       notify("flow.published", { id: publishMatch[1], version });
       return json(response, 200, { version });
@@ -254,6 +287,7 @@ const server = createServer(async (request, response) => {
       definition.slug = `${definition.slug}-copia-${suffix}`;
       definition.isDefault = false;
       definition.enabled = false;
+      definition.payment = { bank: "", holder: "", clabe: "", destinationLast4: "" };
       const id = store.createFlow(definition);
       notify("flow.updated", { id });
       return json(response, 201, { id });
@@ -439,7 +473,7 @@ async function readBuffer(request: IncomingMessage, maxBytes: number): Promise<B
   return Buffer.concat(chunks);
 }
 
-function validateFlow(input: any): FlowDefinition {
+function validateFlow(input: any, existing?: FlowDefinition): FlowDefinition {
   if (!input || input.schemaVersion !== 1 || typeof input.name !== "string") {
     throw new Error("Invalid flow definition");
   }
@@ -503,25 +537,76 @@ function validateFlow(input: any): FlowDefinition {
       throw new Error("Flow assets must live inside the private asset directory");
     }
   }
-  return input as FlowDefinition;
+  const payment = input.payment
+    ? mergePaymentEditorInput(input.payment, existing?.payment)
+    : existing?.payment ?? { bank: "", holder: "", clabe: "", destinationLast4: "" };
+  const paymentErrors = paymentValidationErrors(payment);
+  if (paymentErrors.length > 0) throw new Error(paymentErrors[0]);
+  const templateErrors = paymentTemplateValidationErrors(
+    String(input.copy.paymentInstructions ?? ""),
+    false,
+  );
+  if (templateErrors.length > 0) throw new Error(templateErrors[0]);
+  if (Object.values(input.copy).some((value) => containsRawClabe(String(value ?? "")))) {
+    throw new Error("Usa {{CLABE}}; no escribas una CLABE completa dentro de los mensajes");
+  }
+  return withFlowDefaults({ ...input, payment } as FlowDefinition);
 }
 
 function simulationPreview(flow: FlowDefinition): unknown {
+  const paymentPreview = renderPaymentPreview(flow);
   return {
     flow: flow.name,
     steps: [
       { at: "inbound", label: "G1", content: flow.copy.gate1 },
       { at: "respuesta G1", label: "Assets + G2", content: flow.copy.gate2, assets: flow.assets.afterGate1 },
       { at: "acepta G3", label: "Entrega 5/5", assets: flow.assets.deliveryBundle },
-      { at: `+${flow.timing.paymentDelayMinutes} min`, label: "Instrucciones", content: flow.copy.paymentInstructions },
+      { at: `+${flow.timing.paymentDelayMinutes} min`, label: "Instrucciones", content: paymentPreview },
       { at: `+${flow.timing.remarketing1Hours} h`, label: "RM1", content: flow.copy.remarketing1 },
       { at: `+${flow.timing.remarketing2Hours} h`, label: "RM2 final", content: flow.copy.remarketing2 },
     ],
     warnings: [
       ...(flow.assets.deliveryBundle.some((asset) => !asset.path) ? ["Faltan archivos en la entrega 5/5"] : []),
       ...(flow.activationRules.filter((rule) => rule.enabled).length === 0 ? ["No hay activadores habilitados"] : []),
+      ...(!isCompletePaymentProfile(flow.payment) ? ["Faltan datos en la pestaña Cobro"] : []),
     ],
   };
+}
+
+function assertFlowPublishable(flow: FlowDefinition): void {
+  if (!flow.enabled) return;
+  const paymentErrors = paymentValidationErrors(flow.payment);
+  if (paymentErrors.length > 0) throw new Error(paymentErrors[0]);
+  if (!isCompletePaymentProfile(flow.payment)) {
+    throw new Error("Completa banco, titular y CLABE en la pestaña Cobro antes de publicar");
+  }
+  const templateErrors = paymentTemplateValidationErrors(flow.copy.paymentInstructions, true);
+  if (templateErrors.length > 0) throw new Error(templateErrors[0]);
+}
+
+function flowVersionEditorView<T extends { definition: FlowDefinition }>(value: T) {
+  return {
+    ...value,
+    definition: {
+      ...value.definition,
+      payment: paymentEditorView(value.definition.payment),
+    },
+  };
+}
+
+function renderPaymentPreview(flow: FlowDefinition): string {
+  const values: Record<string, string> = {
+    BANK: flow.payment.bank || "Banco sin configurar",
+    HOLDER: flow.payment.holder || "Titular sin configurar",
+    CLABE: flow.payment.destinationLast4
+      ? `•••• •••• •••• ••${flow.payment.destinationLast4}`
+      : "CLABE sin configurar",
+    DESTINATION_LAST4: flow.payment.destinationLast4 || "••••",
+  };
+  return flow.copy.paymentInstructions.replace(
+    /{{([A-Z0-9_]+)}}/g,
+    (full, name: string) => values[name] ?? full,
+  );
 }
 
 function safeFilename(value: string): string {

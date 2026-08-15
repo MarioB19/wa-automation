@@ -27,6 +27,13 @@ export interface FlowAsset {
   filename?: string;
 }
 
+export interface FlowPaymentProfile {
+  bank: string;
+  holder: string;
+  clabe: string;
+  destinationLast4: string;
+}
+
 export interface FlowDefinition {
   schemaVersion: 1;
   name: string;
@@ -57,6 +64,7 @@ export interface FlowDefinition {
     remarketing1Hours: number;
     remarketing2Hours: number;
   };
+  payment: FlowPaymentProfile;
   receipt: {
     approvalConfidence: number;
   };

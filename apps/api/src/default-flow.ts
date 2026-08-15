@@ -1,4 +1,5 @@
 import type { FlowDefinition } from "./types.js";
+import { normalizeFlowPayment } from "./payment-profile.js";
 
 export const DEFAULT_COSTURA_FLOW: FlowDefinition = {
   schemaVersion: 1,
@@ -74,6 +75,12 @@ export const DEFAULT_COSTURA_FLOW: FlowDefinition = {
     remarketing1Hours: 2,
     remarketing2Hours: 23,
   },
+  payment: {
+    bank: "",
+    holder: "",
+    clabe: "",
+    destinationLast4: "",
+  },
   receipt: {
     approvalConfidence: 0.8,
   },
@@ -99,6 +106,7 @@ export function withFlowDefaults(definition: FlowDefinition): FlowDefinition {
     : definition.ai?.receiptModel;
   return {
     ...definition,
+    payment: normalizeFlowPayment(definition.payment),
     receipt: {
       ...DEFAULT_COSTURA_FLOW.receipt,
       ...definition.receipt,
